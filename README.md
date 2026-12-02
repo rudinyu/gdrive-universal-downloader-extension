@@ -18,7 +18,7 @@ A Chrome & Firefox Extension that auto-detects downloadable content on **any web
 - **Cross-origin image download** — images and PDFs are downloaded via the browser's native download API, bypassing CORS restrictions that would otherwise open the image in a new tab instead of saving it
 - **Resource picker** — scans the page and shows a selectable list of images, videos, PDFs, and HLS playlists with checkboxes
 - **YouTube quality picker** — choose resolution (Auto / 360p / 480p / 720p / 1080p / …) before recording; the player switches to the selected quality so MediaRecorder captures it with full audio
-- **HLS VOD downloader** — detects finished, unencrypted AVC/AAC HLS streams and saves supported TS or fMP4 segments as MP4 without re-encoding
+- **HLS VOD downloader** — detects finished AVC/AAC HLS streams (clear or standard AES-128 encrypted) and saves supported TS or fMP4 segments as MP4 without re-encoding
 - **One-click download** — click the extension icon, hit Download
 - **Auto file-type detection** — badge shows what type was found
 - **No Console required** — all controls are in the popup UI
@@ -118,11 +118,43 @@ A Chrome & Firefox Extension that auto-detects downloadable content on **any web
 2. Select one HLS playlist by itself and click **Download**. By default, a dedicated extension tab opens and starts the highest supported quality using the page title as the filename; the job continues after the popup closes.
 3. To choose a different quality or filename first, check **Choose quality and filename first** in the popup. Then choose options in the dedicated tab and click **Start download**. Keep that tab open until the browser reports that the MP4 is saved.
 
-The downloader supports finished, unencrypted HLS VOD playlists. It remuxes MPEG-TS segments containing AVC/H.264 and AAC into fragmented MP4 without re-encoding, or joins compatible fragmented-MP4 segments. A master variant with one unambiguous external AAC audio rendition is also combined with its AVC video when both playlists use compatible fragmented MP4; track IDs and fragment timing are adjusted without re-encoding. Explicit and implicit byte ranges are supported when the server honors HTTP Range requests. TS discontinuities are rebased through mux.js; fMP4 discontinuities and changing initialization maps are rejected. Segment concurrency is selectable from one to four (default four). Output is streamed to the browser's Origin Private File System (OPFS) when available, with a 4 GiB implementation cap; browsers without OPFS use IndexedDB chunks capped at 192 MiB. The browser's actual storage quota can be lower, and each media segment is capped at 8 MiB.
+The downloader supports finished HLS VOD playlists, either clear or encrypted with standard AES-128 (see [HLS encryption and DRM](#hls-encryption-and-drm)). It remuxes MPEG-TS segments containing AVC/H.264 and AAC into fragmented MP4 without re-encoding, or joins compatible fragmented-MP4 segments. A master variant with one unambiguous external AAC audio rendition is also combined with its AVC video when both playlists use compatible fragmented MP4; track IDs and fragment timing are adjusted without re-encoding. Explicit and implicit byte ranges are supported when the server honors HTTP Range requests. TS discontinuities are rebased through mux.js; fMP4 discontinuities and changing initialization maps are rejected. Segment concurrency is selectable from one to four (default four). Output is streamed to the browser's Origin Private File System (OPFS) when available, with a 4 GiB implementation cap; browsers without OPFS use IndexedDB chunks capped at 192 MiB. The browser's actual storage quota can be lower, and each media segment is capped at 8 MiB.
 
-Separate audio merging is limited to a single clear AVC video track and a single clear AAC audio track in stable fMP4 playlists. When the separate audio playlist is unavailable or cannot be combined, the downloader retries the valid video playlist by itself; if the finished MP4 has no audio track, the filename gains `-no音訊` before `.mp4` and the completion message says that audio is missing. Cancellation, video failures, and storage or permission errors stop the job without this fallback. Ambiguous audio selections are not merged, but a valid selected video playlist may still be downloaded alone. Separate video renditions, encrypted video tracks, changing initialization maps, discontinuities, and unsupported fragment offsets or layouts remain unsupported for remuxing. Cross-origin fetches first include browser cookies, then retry without credentials only if the browser rejects the fetch; HTTP 403/404 responses are reported directly. Automatic HTTP redirects are disabled so a public playlist cannot redirect the extension request to a private or local address; CDNs that require redirects are unsupported. Site/CDN access is not guaranteed: extension host access does not override a site's CORS, authentication, expiry, cookie, or referer policies.
+Separate audio merging is limited to a single clear AVC video track and a single clear AAC audio track in stable fMP4 playlists. When the separate audio playlist is unavailable or cannot be combined, the downloader retries the valid video playlist by itself; if the finished MP4 has no audio track, the filename gains `-no音訊` before `.mp4` and the completion message says that audio is missing. Cancellation, video failures, and storage or permission errors stop the job without this fallback. Ambiguous audio selections are not merged, but a valid selected video playlist may still be downloaded alone. Separate video renditions, encrypted video tracks, changing initialization maps, discontinuities, and unsupported fragment offsets or layouts remain unsupported for remuxing. Cross-origin fetches first include browser cookies, then retry without credentials only if the browser rejects the fetch; HTTP 403/404 responses are reported directly. A playlist, segment, or key request that receives no data for 30 seconds is abandoned and retried (up to three attempts); the timer resets whenever data arrives, so slow but progressing downloads are not cut off. Automatic HTTP redirects are disabled so a public playlist cannot redirect the extension request to a private or local address; CDNs that require redirects are unsupported. Site/CDN access is not guaranteed: extension host access does not override a site's CORS, authentication, expiry, cookie, or referer policies.
 
 The shared HLS pipeline uses browser-specific Chrome MV3 and Firefox WebExtension adapters. It accepts HTTP(S) URLs and rejects private IP literals and local hostnames before starting requests. It does not resolve DNS names itself, so a public-looking hostname that resolves to a private address is not detected by this check.
+
+#### HLS encryption and DRM
+
+**Supported**
+
+- Whole-segment **AES-128** encryption whose key is served from a normal URL (`KEYFORMAT` absent or `identity`)
+  - TS and fMP4 playlists, including encrypted fMP4 initialization sections and separate audio renditions
+  - The IV comes from the `IV` attribute or, if absent, the segment's media sequence number
+  - Each key is fetched once, read up to 64 bytes, and must be exactly 16 bytes; errors never include key URLs
+- AES-128 `EXT-X-SESSION-KEY` in master playlists
+
+Decryption runs locally with the browser's WebCrypto API.
+
+**Cannot be supported**
+
+| Scheme | Reason |
+|------|------|
+| **Widevine** (Netflix, Disney+, paid YouTube content, …) | The key is sealed inside the browser's Content Decryption Module (CDM); extensions can access neither the key nor the decrypted frames |
+| **FairPlay** (Apple) | Same; `skd://` keys are only delivered to Apple's CDM |
+| **PlayReady** (Microsoft) | Same |
+| **SAMPLE-AES / cenc used with any of the above** | Different format, but the key is still inside the CDM |
+
+The only way around these is to break the CDM, which circumvents a technological protection measure. That is prohibited by law (for example Taiwan Copyright Act Art. 80-2 and US DMCA §1201) and by Chrome Web Store and Firefox Add-ons policies. This extension will not implement it.
+
+**Technically possible but not implemented**
+
+| Scheme | Status | Reason |
+|------|------|------|
+| **SAMPLE-AES with an identity key** | Rejected | Requires demuxing and per-sample decryption; such streams are rare in practice |
+| **SAMPLE-AES-CTR / cenc (CMAF) with an identity key** | Rejected | Same; in practice almost always paired with Widevine or PlayReady |
+
+Downloading AES-128 streams may still be restricted by law in some places. Only download content you are entitled to access.
 
 ### ⚙️ PDF Settings
 
@@ -172,7 +204,7 @@ The shared HLS pipeline uses browser-specific Chrome MV3 and Firefox WebExtensio
 | YouTube MediaRecorder | Must keep the tab open during recording; quality depends on what the player actually serves at the selected level |
 | YouTube video-only download | No audio track — use MediaRecorder option for audio+video |
 | CDN images with strict CORS | Falls back to direct-link download (browser saves as-is) |
-| HLS video playlist uses DRM or encryption | Rejected; the extension does not decrypt protected streams |
+| HLS video playlist uses DRM (Widevine, FairPlay, PlayReady) or SAMPLE-AES | Rejected; see [HLS encryption and DRM](#hls-encryption-and-drm). Standard AES-128 streams are decrypted |
 | HLS playlist is live or low-latency, or uses separate video | Rejected with an explanation; ambiguous audio selections are skipped and valid video can be saved without audio |
 | HLS uses a separate AAC rendition in compatible fMP4 playlists | Combined with video into a two-track MP4 without re-encoding; if the rendition cannot be used, valid video-only output is marked `-no音訊.mp4` |
 | HLS uses codecs other than AVC/H.264 and AAC, or changing fMP4 maps/discontinuities | Rejected rather than labeled as MP4 |
@@ -207,7 +239,7 @@ The shared HLS pipeline uses browser-specific Chrome MV3 and Firefox WebExtensio
 - **跨域圖片下載** — 圖片與 PDF 改用瀏覽器原生下載 API，繞過 CORS 限制，不再發生「開啟圖片頁面而非儲存」的問題
 - **資源選擇器** — 掃描頁面並顯示可勾選的圖片、影片、PDF 與 HLS 播放清單
 - **YouTube 畫質選擇器** — 可選擇解析度（Auto / 360p / 480p / 720p / 1080p / …）再錄製；播放器會切換到指定畫質，MediaRecorder 錄到的影片有完整聲音
-- **HLS VOD 下載器** — 偵測已完成且未加密的 AVC/AAC HLS 串流，將支援的 TS 或 fMP4 片段存成 MP4，不重新編碼
+- **HLS VOD 下載器** — 偵測已完成的 AVC/AAC HLS 串流（未加密或標準 AES-128 加密），將支援的 TS 或 fMP4 片段存成 MP4，不重新編碼
 - **一鍵下載** — 點擊擴充功能圖示，按 Download 即可
 - **自動偵測檔案類型** — badge 顯示偵測到的檔案類型
 - **不需 Console** — 所有操作都在 Popup UI 內完成
@@ -307,11 +339,43 @@ The shared HLS pipeline uses browser-specific Chrome MV3 and Firefox WebExtensio
 2. 單獨選擇一個 HLS 播放清單並點 **Download**。預設會開啟專用分頁，自動下載最高支援畫質，並以網頁標題作為檔名；關閉 Popup 後工作仍會繼續。
 3. 若要先選擇畫質或編輯檔名，請在 Popup 勾選 **Choose quality and filename first**。接著在專用分頁選擇選項並點 **Start download**。瀏覽器顯示 MP4 已儲存前，請保持專用分頁開啟。
 
-支援已完成且未加密的 HLS VOD。含 AVC/H.264 與 AAC 的 MPEG-TS 片段會直接 remux 成 fragmented MP4，不重新編碼；相容的 fMP4 片段則會直接串接。若 master variant 明確選出一個外部 AAC 音訊 rendition，且音訊與影片都是相容的 fragmented MP4，也會重整 track ID 與片段時間並合併為同一個 MP4，不重新編碼。若伺服器支援 HTTP Range，會處理明確與連續位元組範圍。TS discontinuity 會由 mux.js 重新定位時間；fMP4 discontinuity 或變更初始化片段會明確拒絕。片段並行數可選 1 到 4（預設 4）。支援時會將輸出串流寫入瀏覽器的 Origin Private File System（OPFS），實作上限為 4 GiB；不支援 OPFS 的瀏覽器會改用 IndexedDB 片段，輸出上限為 192 MiB。瀏覽器實際可用空間可能更少，單一媒體片段上限為 8 MiB。
+支援已完成的 HLS VOD，包含未加密與標準 AES-128 加密的串流（見 [HLS 加密與 DRM](#hls-加密與-drm)）。含 AVC/H.264 與 AAC 的 MPEG-TS 片段會直接 remux 成 fragmented MP4，不重新編碼；相容的 fMP4 片段則會直接串接。若 master variant 明確選出一個外部 AAC 音訊 rendition，且音訊與影片都是相容的 fragmented MP4，也會重整 track ID 與片段時間並合併為同一個 MP4，不重新編碼。若伺服器支援 HTTP Range，會處理明確與連續位元組範圍。TS discontinuity 會由 mux.js 重新定位時間；fMP4 discontinuity 或變更初始化片段會明確拒絕。片段並行數可選 1 到 4（預設 4）。支援時會將輸出串流寫入瀏覽器的 Origin Private File System（OPFS），實作上限為 4 GiB；不支援 OPFS 的瀏覽器會改用 IndexedDB 片段，輸出上限為 192 MiB。瀏覽器實際可用空間可能更少，單一媒體片段上限為 8 MiB。
 
-獨立音訊合併僅支援清晰、穩定的 fMP4 播放清單，且必須各只有一個 AVC 影片軌與 AAC 音訊軌。若獨立音訊播放清單無法使用或無法合併，下載器會改下載仍有效的影片播放清單；若完成的 MP4 沒有音訊軌，檔名會在 `.mp4` 前加上 `-no音訊`，完成訊息也會清楚標示沒有音訊。取消下載、影片失敗、儲存或權限錯誤都會直接停止，不會改成影片備援。模糊的音訊選擇不會合併，但仍可單獨下載有效的影片播放清單。獨立影像、加密影片軌、變更初始化片段、discontinuity，以及不支援的 fragment offset/layout 仍不受支援。跨來源請求會先附帶瀏覽器 Cookie；只有瀏覽器拒絕請求時才會改用不帶憑證重試，HTTP 403/404 則會直接回報。為避免公開播放清單將擴充功能請求重新導向至私有或本機位址，HLS 請求不會自動跟隨 HTTP redirect；依賴 redirect 的 CDN 不受支援。網站或 CDN 仍可能因 CORS、登入狀態、連結期限、Cookie 或 Referer 規則而阻擋擴充功能的請求。
+獨立音訊合併僅支援清晰、穩定的 fMP4 播放清單，且必須各只有一個 AVC 影片軌與 AAC 音訊軌。若獨立音訊播放清單無法使用或無法合併，下載器會改下載仍有效的影片播放清單；若完成的 MP4 沒有音訊軌，檔名會在 `.mp4` 前加上 `-no音訊`，完成訊息也會清楚標示沒有音訊。取消下載、影片失敗、儲存或權限錯誤都會直接停止，不會改成影片備援。模糊的音訊選擇不會合併，但仍可單獨下載有效的影片播放清單。獨立影像、加密影片軌、變更初始化片段、discontinuity，以及不支援的 fragment offset/layout 仍不受支援。跨來源請求會先附帶瀏覽器 Cookie；只有瀏覽器拒絕請求時才會改用不帶憑證重試，HTTP 403/404 則會直接回報。播放清單、片段或金鑰請求若 30 秒都沒收到資料，會放棄並重試（最多三次）；只要持續有資料進來，計時就會重新開始，因此網路慢但仍在下載的片段不會被中斷。為避免公開播放清單將擴充功能請求重新導向至私有或本機位址，HLS 請求不會自動跟隨 HTTP redirect；依賴 redirect 的 CDN 不受支援。網站或 CDN 仍可能因 CORS、登入狀態、連結期限、Cookie 或 Referer 規則而阻擋擴充功能的請求。
 
 共用 HLS 流程透過 Chrome MV3 與 Firefox WebExtension adapter 呼叫瀏覽器 API。支援 HTTP(S) URL，並會在發出請求前拒絕私有 IP 字面值與本機主機名稱。流程不會自行解析 DNS，因此無法辨識解析到私有位址的公開格式主機名稱。
+
+#### HLS 加密與 DRM
+
+**✅ 支援**
+
+- **AES-128 整段加密**，且金鑰是普通網址可以直接抓的（沒寫 `KEYFORMAT` 或為 `identity`）
+  - TS 與 fMP4 都支援，包含加密的 fMP4 初始化片段與獨立音軌
+  - IV 有寫 `IV=` 就用它，沒寫就用該片段的 media sequence number 推算
+  - 每個金鑰只抓一次，最多讀取 64 bytes，且必須剛好 16 bytes；錯誤訊息不會包含金鑰網址
+- 主播放清單中的 AES-128 `EXT-X-SESSION-KEY`
+
+解密在本機以瀏覽器的 WebCrypto API 進行。
+
+**⛔ 不能做**
+
+| 項目 | 原因 |
+|------|------|
+| **Widevine**（Netflix、Disney+、YouTube 付費內容等） | 金鑰被封在瀏覽器內建的解密模組（CDM）裡，擴充功能拿不到金鑰，也拿不到解密後的畫面 |
+| **FairPlay**（Apple） | 同上；`skd://` 的金鑰只會交給 Apple 的 CDM |
+| **PlayReady**（Microsoft） | 同上 |
+| **搭配上述系統的 SAMPLE-AES 或 cenc** | 格式不同，但金鑰一樣在 CDM 裡 |
+
+唯一的辦法是破解 CDM，屬於規避防盜拷措施，違反法律（例如台灣《著作權法》第 80 條之 2、美國 DMCA §1201）以及 Chrome Web Store 與 Firefox 附加元件的政策。本擴充功能不會實作。
+
+**⏸ 技術上做得到，但目前沒做**
+
+| 項目 | 現況 | 原因 |
+|------|------|------|
+| **用普通金鑰的 SAMPLE-AES** | 拒絕 | 需要拆開影音格式、逐塊解密，且這類串流實務上很少見 |
+| **用普通金鑰的 SAMPLE-AES-CTR / cenc**（CMAF） | 拒絕 | 理由同上；實務上幾乎都搭配 Widevine 或 PlayReady |
+
+即使是 AES-128 串流，部分地區的法律仍可能限制下載。請只下載你有權存取的內容。
 
 ### ⚙️ PDF 設定說明
 
@@ -361,7 +425,7 @@ The shared HLS pipeline uses browser-specific Chrome MV3 and Firefox WebExtensio
 | YouTube MediaRecorder | 錄製期間需保持分頁開啟；實際畫質取決於播放器在該等級實際提供的串流 |
 | YouTube 無聲直接下載 | 無音軌 — 需要聲音請選 MediaRecorder 選項 |
 | CDN 圖片有嚴格 CORS 限制 | 退回直接連結下載（瀏覽器原生存檔） |
-| HLS 影片播放清單使用 DRM 或加密 | 明確拒絕；擴充功能不會解密受保護串流 |
+| HLS 影片播放清單使用 DRM（Widevine、FairPlay、PlayReady）或 SAMPLE-AES | 明確拒絕，見 [HLS 加密與 DRM](#hls-加密與-drm)；標準 AES-128 串流會解密 |
 | HLS 是直播、低延遲或使用獨立影像 | 顯示原因並拒絕下載；模糊的音訊選擇會略過，若影片有效則可另存無音訊檔案 |
 | HLS 使用相容 fMP4 的獨立 AAC 音訊 rendition | 不重新編碼合併為雙軌 MP4；若獨立音訊無法使用，仍有效的純影片輸出會標示 `-no音訊.mp4` |
 | HLS 使用 AVC/H.264、AAC 以外的 codec，或 fMP4 初始化資料改變／discontinuity | 明確拒絕，避免輸出不相容的 MP4 |
