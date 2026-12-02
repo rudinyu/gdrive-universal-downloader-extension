@@ -450,6 +450,12 @@
           const response = await fetchBytes(url, range, requestSignal, Core.LIMITS.MAX_SEGMENT_BYTES);
           return response.bytes;
         },
+        // AES-128 keys are exactly 16 bytes; cap the read so a misconfigured
+        // key URL cannot pull a large response into memory.
+        fetchKey: async (url, requestSignal) => {
+          const response = await fetchBytes(url, null, requestSignal, 64);
+          return response.bytes;
+        },
         appendChunk: (bytes, offset) => Storage.appendOutputChunk(jobId, offset, bytes),
         onProgress: ({ completed, total, bytes }) => {
           const percent = Math.floor((completed / total) * 100);

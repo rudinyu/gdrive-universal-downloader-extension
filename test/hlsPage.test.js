@@ -14,7 +14,7 @@ const waitFor = async predicate => {
   throw new Error('Timed out waiting for the HLS page state to update.');
 };
 
-const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', autoStart = true, downloadImpl, separateDownloadImpl }) => {
+const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', autoStart = true, networkFetchImpl, downloadImpl, separateDownloadImpl }) => {
   const requests = [];
   const savedOptions = [];
   const job = { id: jobId, playlistUrl, referer: '', title, status: 'queued', autoStart };
@@ -33,6 +33,7 @@ const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', a
     network: {
       fetch: jest.fn(async (url, options) => {
         requests.push({ url, options });
+        if (networkFetchImpl) return networkFetchImpl(url, options);
         const source = playlists.get(url);
         if (source === undefined) throw new Error('Unexpected test request.');
         const bytes = new TextEncoder().encode(source);
@@ -125,6 +126,56 @@ const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', a
       document.body.innerHTML = '';
     },
   };
+};
+
+const makeNetworkResponse = (url, status, headers, body) => {
+  const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : Uint8Array.from(body);
+  const normalizedHeaders = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    url,
+    headers: { get: name => normalizedHeaders[name.toLowerCase()] ?? null },
+    arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  };
+};
+
+const mountByteRangePage = ({ status = 206, contentRange = 'bytes 2-4/10', body = new Uint8Array([0x10, 0x20, 0x30]) } = {}) => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174040';
+  const playlistUrl = 'https://cdn.example/ranged.m3u8';
+  const segmentUrl = 'https://cdn.example/media.bin';
+  const playlistText = ['#EXTM3U', '#EXT-X-TARGETDURATION:4', '#EXTINF:4,', '#EXT-X-BYTERANGE:3@2', 'media.bin', '#EXT-X-ENDLIST'].join('\n');
+  const playlistBody = new TextEncoder().encode(playlistText);
+  const playlists = new Map([[playlistUrl, playlistText]]);
+  const harness = mountHlsPage({
+    jobId,
+    playlistUrl,
+    playlists,
+    autoStart: false,
+    networkFetchImpl: async url => {
+      if (url === playlistUrl) {
+        return makeNetworkResponse(url, 200, {
+          'content-type': 'application/vnd.apple.mpegurl',
+          'content-length': String(playlistBody.byteLength),
+        }, playlistBody);
+      }
+      if (url === segmentUrl) {
+        return makeNetworkResponse(url, status, {
+          'content-type': 'video/mp2t',
+          ...(contentRange ? { 'content-range': contentRange } : {}),
+          'content-length': String(body.byteLength),
+        }, body);
+      }
+      throw new Error(`Unexpected test request: ${url}`);
+    },
+    downloadImpl: async (playlist, options) => {
+      const segment = playlist.segments[0];
+      const bytes = await options.fetchBytes(segment.url, segment.range, options.signal);
+      await options.appendChunk(bytes, 0);
+      return { bytes: bytes.byteLength, segments: 1, mediaSegments: 1, container: playlist.container, hasAudio: true };
+    },
+  });
+  return { harness, playlistUrl, segmentUrl, body };
 };
 
 test('the HLS job page downloads the chosen variant using the sanitized custom filename', async () => {
@@ -262,6 +313,86 @@ test('the HLS job page downloads the chosen variant using the sanitized custom f
     delete window.GUDHlsCore;
     delete window.GUDHlsPlatform;
     document.body.innerHTML = '';
+  }
+});
+
+test('passes an honored byte range through the HLS page fetcher and saves the matching bytes', async () => {
+  const { harness, playlistUrl, segmentUrl, body } = mountByteRangePage();
+
+  try {
+    await waitFor(() => document.getElementById('status').textContent.includes('finished segments are ready'));
+
+    document.getElementById('startBtn').click();
+    await waitFor(() => harness.savedOptions.length === 1);
+
+    expect(harness.downloadSpy).toHaveBeenCalledTimes(1);
+    expect(harness.downloadSpy.mock.calls[0][0].segments[0].range).toEqual({ offset: 2, length: 3 });
+    expect(harness.platform.network.fetch.mock.calls.map(([url, options]) => ({ url, range: options.headers?.Range }))).toEqual([
+      { url: playlistUrl, range: undefined },
+      { url: segmentUrl, range: 'bytes=2-4' },
+    ]);
+    expect(harness.storage.appendOutputChunk).toHaveBeenCalledTimes(1);
+    expect(Array.from(harness.storage.appendOutputChunk.mock.calls[0][2])).toEqual(Array.from(body));
+    expect(harness.platform.downloads.download).toHaveBeenCalledTimes(1);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test.each([
+  ['an HTTP 200 response that ignores Range', { status: 200, contentRange: '' }, 'The server did not honor an HLS byte-range request.'],
+  ['a mismatched Content-Range on HTTP 206', { status: 206, contentRange: 'bytes 0-2/10' }, 'The server did not honor an HLS byte-range request.'],
+  ['a body with the wrong byte-range length', { status: 206, contentRange: 'bytes 2-4/10', body: new Uint8Array([0x10, 0x20]) }, 'A byte-range response had the wrong length.'],
+])('rejects %s before browser download', async (_caseName, response, expectedMessage) => {
+  const { harness, playlistUrl, segmentUrl } = mountByteRangePage(response);
+
+  try {
+    await waitFor(() => document.getElementById('status').textContent.includes('finished segments are ready'));
+    document.getElementById('startBtn').click();
+    await waitFor(() => document.getElementById('status').textContent.includes(expectedMessage));
+
+    expect(harness.downloadSpy).toHaveBeenCalledTimes(1);
+    expect(harness.platform.network.fetch.mock.calls.map(([url, options]) => ({ url, range: options.headers?.Range }))).toEqual([
+      { url: playlistUrl, range: undefined },
+      { url: segmentUrl, range: 'bytes=2-4' },
+    ]);
+    expect(harness.storage.appendOutputChunk).not.toHaveBeenCalled();
+    expect(harness.storage.finishOutput).not.toHaveBeenCalled();
+    expect(harness.platform.downloads.download).not.toHaveBeenCalled();
+    expect(harness.savedOptions).toHaveLength(0);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('rejects a protected master playlist before fetching its variant or creating output', async () => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174041';
+  const masterUrl = 'https://cdn.example/protected-master.m3u8';
+  const variantUrl = 'https://cdn.example/variant/index.m3u8';
+  const playlists = new Map([
+    [masterUrl, [
+      '#EXTM3U',
+      '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="https://cdn.example/session-key"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2"',
+      'variant/index.m3u8',
+    ].join('\n')],
+    [variantUrl, ['#EXTM3U', '#EXTINF:4,', 'segment.ts', '#EXT-X-ENDLIST'].join('\n')],
+  ]);
+  const harness = mountHlsPage({ jobId, playlistUrl: masterUrl, playlists });
+
+  try {
+    await waitFor(() => document.getElementById('status').textContent.includes('DRM-protected or sample-encrypted HLS is not supported.'));
+
+    expect(harness.requests.map(request => request.url)).toEqual([masterUrl]);
+    expect(harness.platform.network.fetch).toHaveBeenCalledTimes(1);
+    expect(harness.storage.createOutput).not.toHaveBeenCalled();
+    expect(harness.storage.appendOutputChunk).not.toHaveBeenCalled();
+    expect(harness.storage.finishOutput).not.toHaveBeenCalled();
+    expect(harness.downloadSpy).not.toHaveBeenCalled();
+    expect(harness.separateDownloadSpy).not.toHaveBeenCalled();
+    expect(harness.platform.downloads.download).not.toHaveBeenCalled();
+  } finally {
+    harness.cleanup();
   }
 });
 
@@ -416,7 +547,7 @@ test('adds the no-audio suffix and status for a regular video-only playlist', as
   }
 });
 
-test('falls back to video when the separate audio playlist is encrypted', async () => {
+test('falls back to video when the separate audio playlist is DRM-protected', async () => {
   const jobId = '123e4567-e89b-12d3-a456-426614174025';
   const masterUrl = 'https://cdn.example/master.m3u8?token=private';
   const videoUrl = 'https://cdn.example/video.m3u8';
@@ -429,7 +560,7 @@ test('falls back to video when the separate audio playlist is encrypted', async 
       'video.m3u8',
     ].join('\n')],
     [videoUrl, ['#EXTM3U', '#EXT-X-MAP:URI="v-init.mp4"', '#EXTINF:1,', 'v.m4s', '#EXT-X-ENDLIST'].join('\n')],
-    [audioUrl, ['#EXTM3U', '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"', '#EXTINF:1,', 'a.m4s', '#EXT-X-ENDLIST'].join('\n')],
+    [audioUrl, ['#EXTM3U', '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="key.bin"', '#EXTINF:1,', 'a.m4s', '#EXT-X-ENDLIST'].join('\n')],
   ]);
   const harness = mountHlsPage({
     jobId,

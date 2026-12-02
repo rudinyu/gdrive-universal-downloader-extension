@@ -106,6 +106,39 @@
     return parsed.href;
   };
 
+  // Only whole-segment AES-128 with a clear (identity) key is supported. Every
+  // other method or key format (SAMPLE-AES, Widevine, FairPlay, PlayReady, …)
+  // is DRM and stays rejected.
+  const assertSupportedKeyMethod = attrs => {
+    const method = attrs.METHOD;
+    if (method === 'NONE') return false;
+    const keyFormat = attrs.KEYFORMAT === undefined ? 'identity' : attrs.KEYFORMAT;
+    if (method !== 'AES-128' || keyFormat !== 'identity') {
+      fail('DRM-protected or sample-encrypted HLS is not supported.', 'HLS_ENCRYPTED');
+    }
+    if (!attrs.URI) fail('HLS encryption key has no URL.', 'HLS_MALFORMED');
+    return true;
+  };
+
+  const parseKeyIv = value => {
+    if (value === undefined) return null;
+    const match = /^0[xX]([0-9a-fA-F]{1,32})$/.exec(value);
+    if (!match) fail('HLS encryption IV is malformed.', 'HLS_MALFORMED');
+    const hex = match[1].padStart(32, '0');
+    const iv = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) iv[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    return iv;
+  };
+
+  // RFC 8216 §5.2: without an IV attribute, the IV is the segment's media
+  // sequence number as a 128-bit big-endian integer.
+  const sequenceIv = sequence => {
+    const iv = new Uint8Array(16);
+    let value = BigInt(sequence);
+    for (let i = 15; i >= 0 && value > 0n; i--) { iv[i] = Number(value & 0xffn); value >>= 8n; }
+    return iv;
+  };
+
   const stripPlaylistBom = text => typeof text === 'string' ? text.replace(/^\uFEFF/, '') : text;
 
   const parseMasterPlaylist = (text, baseUrl) => {
@@ -119,7 +152,11 @@
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (line.startsWith('#EXT-X-SESSION-KEY:')) fail('Encrypted or DRM-protected HLS is not supported.', 'HLS_ENCRYPTED');
+      if (line.startsWith('#EXT-X-SESSION-KEY:')) {
+        // A session key only preloads a key that media playlists declare again.
+        // Accept clear-key AES-128 hints; anything else is DRM.
+        assertSupportedKeyMethod(parseAttributeList(line.slice(line.indexOf(':') + 1)));
+      }
       if (line.startsWith('#EXT-X-DEFINE:')) fail('HLS variable substitution is not supported.', 'HLS_UNSUPPORTED');
       if (line.startsWith('#EXT-X-MEDIA:')) {
         const attrs = parseAttributeList(line.slice(line.indexOf(':') + 1));
@@ -214,6 +251,9 @@
     let hasEndList = false;
     let playlistType = '';
     let discontinuity = false;
+    let mediaSequence = 0;
+    let sawSegment = false;
+    let currentKey = null;
     const rangeFor = (url, value) => {
       const offset = implicitRangeOffsets.get(url);
       const range = parseByteRange(value, offset);
@@ -223,10 +263,17 @@
 
     for (const line of lines) {
       if (!line) continue;
-      if (line.startsWith('#EXT-X-SESSION-KEY:')) fail('Encrypted or DRM-protected HLS is not supported.', 'HLS_ENCRYPTED');
+      if (line.startsWith('#EXT-X-SESSION-KEY:')) fail('Session keys are only valid in multivariant playlists.', 'HLS_MALFORMED');
       if (line.startsWith('#EXT-X-KEY:')) {
         const attrs = parseAttributeList(line.slice(line.indexOf(':') + 1));
-        if (attrs.METHOD !== 'NONE') fail('Encrypted or DRM-protected HLS is not supported.', 'HLS_ENCRYPTED');
+        currentKey = assertSupportedKeyMethod(attrs)
+          ? { method: 'AES-128', url: resolveHttpUrl(attrs.URI, baseUrl, 'encryption key'), iv: parseKeyIv(attrs.IV) }
+          : null;
+      } else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        if (sawSegment) fail('Media sequence must appear before the first segment.', 'HLS_MALFORMED');
+        const value = line.slice(line.indexOf(':') + 1).trim();
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) fail('Playlist media sequence is malformed.', 'HLS_MALFORMED');
+        mediaSequence = Number(value);
       } else if (line.startsWith('#EXT-X-DEFINE:')) {
         fail('HLS variable substitution is not supported.', 'HLS_UNSUPPORTED');
       } else if (line.startsWith('#EXT-X-TARGETDURATION:')) {
@@ -246,7 +293,8 @@
         if (!attrs.URI) fail('HLS initialization segment has no URL.', 'HLS_MALFORMED');
         const url = resolveHttpUrl(attrs.URI, baseUrl, 'initialization segment');
         const range = attrs.BYTERANGE ? rangeFor(url, attrs.BYTERANGE) : null;
-        currentMap = { url, range };
+        if (currentKey && !currentKey.iv) fail('An encrypted initialization segment requires an explicit IV.', 'HLS_MALFORMED');
+        currentMap = { url, range, key: currentKey ? { ...currentKey } : null };
       } else if (line === '#EXT-X-ENDLIST') {
         hasEndList = true;
       } else if (line === '#EXT-X-DISCONTINUITY') {
@@ -260,13 +308,18 @@
       } else if (!line.startsWith('#')) {
         if (pendingDuration === null) fail('Playlist contains a segment URL without EXTINF.', 'HLS_MALFORMED');
         const url = resolveHttpUrl(line, baseUrl, 'segment');
+        const sequence = mediaSequence + segments.length;
+        if (!Number.isSafeInteger(sequence)) fail('Playlist media sequence is malformed.', 'HLS_MALFORMED');
         segments.push({
           url,
           duration: pendingDuration,
           range: pendingRange ? rangeFor(url, pendingRange) : null,
           map: currentMap,
           discontinuity,
+          sequence,
+          key: currentKey ? { method: currentKey.method, url: currentKey.url, iv: currentKey.iv || sequenceIv(sequence) } : null,
         });
+        sawSegment = true;
         pendingDuration = null;
         pendingRange = null;
         discontinuity = false;
@@ -280,7 +333,8 @@
 
     const hasMap = segments.some(segment => segment.map);
     if (hasMap && segments.some(segment => !segment.map)) fail('Playlist mixes fMP4 and transport-stream segments.', 'HLS_UNSUPPORTED');
-    return { segments, targetDuration, playlistType, container: hasMap ? 'fmp4' : 'ts' };
+    const encrypted = segments.some(segment => segment.key) || segments.some(segment => segment.map?.key);
+    return { segments, targetDuration, playlistType, container: hasMap ? 'fmp4' : 'ts', encrypted };
   };
 
   const isTransportStream = (bytes) => {
@@ -811,8 +865,10 @@
     };
   };
 
+  const sameKey = (left, right) => (!left && !right) || (!!left && !!right && left.url === right.url &&
+    !!left.iv === !!right.iv && (!left.iv || left.iv.every((value, index) => value === right.iv[index])));
   const sameMap = (left, right) => !!left && !!right && left.url === right.url &&
-    JSON.stringify(left.range || null) === JSON.stringify(right.range || null);
+    JSON.stringify(left.range || null) === JSON.stringify(right.range || null) && sameKey(left.key, right.key);
 
   const mediaPlaylistUnsupportedReason = playlist => {
     if (playlist?.container !== 'fmp4') return '';
@@ -867,6 +923,52 @@
     return { trackId: tracks[0].trackId, defaultSampleSize: readTrexDefaultSampleSize(bytes, trex[0], tracks[0].trackId) };
   };
 
+  const validateSeparateRollSampleGroup = (bytes, box, expectedSampleCount) => {
+    const boxStart = box.offset + box.headerSize;
+    const boxEnd = box.offset + box.size;
+    if (boxStart + 4 > boxEnd || boxEnd > bytes.byteLength) {
+      fail('Separate rendition sample-group box is malformed.', 'HLS_UNSUPPORTED');
+    }
+    const view = viewOf(bytes);
+    const fullBox = view.getUint32(boxStart, false);
+    const version = fullBox >>> 24;
+    const flags = fullBox & 0xffffff;
+    if ((version !== 0 && version !== 1) || flags !== 0) {
+      fail('Separate rendition sample-group version or flags are unsupported.', 'HLS_UNSUPPORTED');
+    }
+
+    let cursor = boxStart + 4;
+    if (cursor + 4 > boxEnd) fail('Separate rendition sample-group box is malformed.', 'HLS_UNSUPPORTED');
+    const groupingType = String.fromCharCode(bytes[cursor], bytes[cursor + 1], bytes[cursor + 2], bytes[cursor + 3]);
+    cursor += 4;
+    if (groupingType !== 'roll') fail('Separate rendition sample-group type is unsupported.', 'HLS_UNSUPPORTED');
+    if (version === 1) {
+      if (cursor + 4 > boxEnd) fail('Separate rendition sample-group parameter is malformed.', 'HLS_UNSUPPORTED');
+      cursor += 4;
+    }
+    if (cursor + 4 > boxEnd) fail('Separate rendition sample-group entry count is malformed.', 'HLS_UNSUPPORTED');
+    const entryCount = view.getUint32(cursor, false);
+    cursor += 4;
+    const entriesBytes = entryCount * 8;
+    if (!Number.isSafeInteger(entriesBytes) || cursor + entriesBytes !== boxEnd) {
+      fail('Separate rendition sample-group entries are malformed.', 'HLS_UNSUPPORTED');
+    }
+
+    let mappedSampleCount = 0;
+    for (let index = 0; index < entryCount; index++) {
+      const sampleCount = view.getUint32(cursor, false);
+      if (!sampleCount) fail('Separate rendition sample-group entries must map samples.', 'HLS_UNSUPPORTED');
+      mappedSampleCount += sampleCount;
+      if (!Number.isSafeInteger(mappedSampleCount)) {
+        fail('Separate rendition sample-group sample count is invalid.', 'HLS_UNSUPPORTED');
+      }
+      cursor += 8;
+    }
+    if (mappedSampleCount !== expectedSampleCount) {
+      fail('Separate rendition sample groups do not match the fragment sample count.', 'HLS_UNSUPPORTED');
+    }
+  };
+
   const inspectSeparateFmp4Fragment = (bytes, expectedTrackId, timescale, trexDefaultSampleSize) => {
     if (!(bytes instanceof Uint8Array) || !isValidMp4MediaSegment(bytes)) {
       fail('A separate rendition segment is not a valid fragmented MP4 segment.', 'HLS_UNSUPPORTED');
@@ -894,8 +996,9 @@
     const tfhds = trafChildren.filter(box => box.type === 'tfhd');
     const tfdts = trafChildren.filter(box => box.type === 'tfdt');
     const truns = trafChildren.filter(box => box.type === 'trun');
+    const sbgps = trafChildren.filter(box => box.type === 'sbgp');
     if (tfhds.length !== 1 || tfdts.length !== 1 || !truns.length ||
-        trafChildren.some(box => !['tfhd', 'tfdt', 'trun', 'sdtp'].includes(box.type))) {
+        trafChildren.some(box => !['tfhd', 'tfdt', 'trun', 'sdtp', 'sbgp'].includes(box.type))) {
       fail('Separate rendition fragments use unsupported track-fragment boxes.', 'HLS_UNSUPPORTED');
     }
     const tfhd = tfhds[0];
@@ -926,6 +1029,7 @@
     const mdatStart = mdat.offset + mdat.headerSize;
     const mdatEnd = mdat.offset + mdat.size;
     const sampleExtents = [];
+    let totalSampleCount = 0;
     for (const trun of truns) {
       if (trun.size < trun.headerSize + 8) fail('Separate rendition sample-run header is malformed.', 'HLS_UNSUPPORTED');
       const fullBox = view.getUint32(trun.offset + trun.headerSize, false);
@@ -936,6 +1040,10 @@
         fail('Separate rendition fragments require supported sample-run data offsets.', 'HLS_UNSUPPORTED');
       }
       const sampleCount = view.getUint32(trun.offset + trun.headerSize + 4, false);
+      totalSampleCount += sampleCount;
+      if (!Number.isSafeInteger(totalSampleCount)) {
+        fail('Separate rendition fragment sample count is invalid.', 'HLS_UNSUPPORTED');
+      }
       let cursor = trun.offset + trun.headerSize + 8;
       const trunEnd = trun.offset + trun.size;
       if (cursor + 4 > trunEnd) fail('Separate rendition sample-run data offset is malformed.', 'HLS_UNSUPPORTED');
@@ -983,6 +1091,7 @@
       }
       sampleExtents.push({ start: sampleStart, end: sampleEnd });
     }
+    for (const sbgp of sbgps) validateSeparateRollSampleGroup(bytes, sbgp, totalSampleCount);
     sampleExtents.sort((left, right) => left.start - right.start);
     if (sampleExtents.some((extent, index) => index > 0 && extent.start < sampleExtents[index - 1].end)) {
       fail('Separate rendition sample payloads overlap.', 'HLS_UNSUPPORTED');
@@ -1101,6 +1210,56 @@
     fail('Network request failed.', 'HLS_NETWORK');
   };
 
+  // Wraps the caller's fetchBytes so encrypted segments and initialization
+  // sections are fetched, size-checked as ciphertext, and decrypted before any
+  // MP4/TS validation. Keys are fetched once per URL and never logged.
+  const createResourceLoader = options => {
+    const { fetchBytes } = options;
+    const fetchKey = typeof options.fetchKey === 'function'
+      ? options.fetchKey
+      : (url, signal) => fetchBytes(url, null, signal);
+    const keyCache = new Map();
+    const getSubtle = () => options.subtle || globalThis.crypto?.subtle;
+
+    const loadKey = (url, signal) => {
+      if (!keyCache.has(url)) {
+        const pending = (async () => {
+          const subtle = getSubtle();
+          if (!subtle) fail('This browser cannot decrypt AES-128 HLS.', 'HLS_ENCRYPTED');
+          const raw = await fetchKey(url, signal);
+          if (!(raw instanceof Uint8Array) || raw.byteLength !== 16) {
+            fail('The HLS encryption key is not a valid AES-128 key.', 'HLS_ENCRYPTED');
+          }
+          try {
+            return await subtle.importKey('raw', raw, { name: 'AES-CBC' }, false, ['decrypt']);
+          } catch {
+            fail('The HLS encryption key could not be loaded.', 'HLS_ENCRYPTED');
+          }
+        })();
+        // A failed key fetch must not poison later retries of the same job.
+        pending.catch(() => keyCache.delete(url));
+        keyCache.set(url, pending);
+      }
+      return keyCache.get(url);
+    };
+
+    return async (item, signal, sizeLimit = LIMITS.MAX_SEGMENT_BYTES) => {
+      const bytes = await fetchBytes(item.url, item.range, signal);
+      if (!item.key) return bytes;
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength > sizeLimit) return bytes; // caller reports the limit
+      if (!bytes.byteLength || bytes.byteLength % 16 !== 0) {
+        fail('An encrypted HLS segment has an invalid length.', 'HLS_DECRYPT');
+      }
+      const key = await loadKey(item.key.url, signal);
+      if (signal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
+      try {
+        return new Uint8Array(await getSubtle().decrypt({ name: 'AES-CBC', iv: item.key.iv }, key, bytes));
+      } catch {
+        fail('An encrypted HLS segment could not be decrypted. The key may be wrong or expired.', 'HLS_DECRYPT');
+      }
+    };
+  };
+
   const downloadMediaPlaylist = async (playlist, options = {}) => {
     const { fetchBytes, appendChunk, signal, onProgress, muxjs } = options;
     const requestedConcurrency = Number(options.concurrency);
@@ -1152,8 +1311,9 @@
       }
     };
 
+    const loadResource = createResourceLoader(options);
     if (isFmp4) {
-      const mapBytes = normalizeMp4BoxSizes(await fetchBytes(firstMap.url, firstMap.range, signal));
+      const mapBytes = normalizeMp4BoxSizes(await loadResource(firstMap, signal));
       totalInputBytes += mapBytes.byteLength;
       if (!isValidMp4InitializationSegment(mapBytes)) fail('The HLS initialization segment is not a compatible MP4 file.', 'HLS_UNSUPPORTED');
       await write(mapBytes);
@@ -1164,7 +1324,7 @@
     for (let start = 0; start < playlist.segments.length; start += concurrency) {
       if (signal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
       const batch = playlist.segments.slice(start, start + concurrency);
-      const fetched = await Promise.all(batch.map(segment => fetchBytes(segment.url, segment.range, signal)));
+      const fetched = await Promise.all(batch.map(segment => loadResource(segment, signal)));
       if (signal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
       for (let i = 0; i < batch.length; i++) {
         const segment = batch[i];
@@ -1229,14 +1389,15 @@
     }
     if (signal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
 
-    let videoMapBytes = normalizeMp4BoxSizes(await fetchBytes(videoPlaylist.segments[0].map.url, videoPlaylist.segments[0].map.range, signal));
+    const loadResource = createResourceLoader(options);
+    let videoMapBytes = normalizeMp4BoxSizes(await loadResource(videoPlaylist.segments[0].map, signal));
     if (!(videoMapBytes instanceof Uint8Array) || videoMapBytes.byteLength > LIMITS.MAX_SEGMENT_BYTES) {
       fail('The video initialization segment exceeds the supported size limit.', 'HLS_LIMIT');
     }
     const videoDefaults = validateSeparateVideoInitialization(videoMapBytes);
     let audioMapBytes;
     try {
-      audioMapBytes = normalizeMp4BoxSizes(await fetchBytes(audioPlaylist.segments[0].map.url, audioPlaylist.segments[0].map.range, signal));
+      audioMapBytes = normalizeMp4BoxSizes(await loadResource(audioPlaylist.segments[0].map, signal));
     } catch (error) {
       throw markAudioFallbackError(error);
     }
@@ -1320,7 +1481,7 @@
     const fetchFragment = async (track, index) => {
       if (signal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
       const segment = track.playlist.segments[index];
-      const bytes = await fetchBytes(segment.url, segment.range, signal);
+      const bytes = await loadResource(segment, signal);
       if (signal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
       if (!(bytes instanceof Uint8Array) || bytes.byteLength > LIMITS.MAX_SEGMENT_BYTES) {
         fail('A media segment exceeds the supported size limit.', 'HLS_LIMIT');
