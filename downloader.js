@@ -1,11 +1,11 @@
-// GDrive Universal Downloader v3.8.0 — Injected Logic
+// GDrive Universal Downloader v3.9.0-beta.2 — Injected Logic
 // Reads state and logs to window.__gdriveUniversalDownloader
 
 (function () {
   // Marker so popup can verify the IIFE actually executed
   window.__gudRunMarker = Date.now();
 
-  const VERSION = '3.8.0';
+  const VERSION = '3.9.0-beta.2';
   const CONFIG = {
     DEFAULT_SCALE: 1.0,
     DEFAULT_QUALITY: 0.82,

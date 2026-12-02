@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.0-beta.2] - 2026-12-02
+
+### Added
+- HLS playlist, segment, and key requests now fail after 30 seconds without receiving data and are
+  retried like other network errors. The timeout resets whenever body data arrives, so slow but
+  progressing downloads are not cut off.
+
+## [3.9.0-beta.1] - 2026-12-02
+
+### Added
+- HLS downloads now decrypt standard AES-128 (identity key) encrypted streams locally, for both
+  TS and fMP4 playlists, including encrypted fMP4 initialization sections and separate audio.
+  The IV comes from the `IV` attribute or, if absent, the media sequence number.
+- Multivariant playlists with an AES-128 `EXT-X-SESSION-KEY` are no longer rejected.
+
+### Unchanged
+- DRM (Widevine, FairPlay, PlayReady), `SAMPLE-AES`, and non-identity `KEYFORMAT`s are still rejected.
+
+## [3.8.2] - 2026-11-27
+
+### Fixed
+- Allows separate-audio fMP4 assembly with validated `roll` sample-group metadata.
+
 ## [3.8.0] - 2026-11-12
 
 ### Added

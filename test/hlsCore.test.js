@@ -95,6 +95,62 @@ const setSeparateFragmentDecodeTime = (bytes, decodeTime) => {
   return bytes;
 };
 
+const getSeparateFragmentSampleCount = bytes => {
+  const moof = Core.readMp4Boxes(bytes).find(box => box.type === 'moof');
+  const traf = readChildBoxes(bytes, moof).find(box => box.type === 'traf');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return readChildBoxes(bytes, traf)
+    .filter(box => box.type === 'trun')
+    .reduce((count, box) => count + view.getUint32(box.offset + box.headerSize + 4, false), 0);
+};
+
+const makeRollSampleGroup = sampleCount => {
+  const payload = new Uint8Array(20);
+  const view = new DataView(payload.buffer);
+  view.setUint32(0, 0, false);
+  payload.set([114, 111, 108, 108], 4);
+  view.setUint32(8, 1, false);
+  view.setUint32(12, sampleCount, false);
+  view.setUint32(16, 1, false);
+  return makeBox('sbgp', payload);
+};
+
+const addRollSampleGroupToSeparateFragment = (bytes, sampleCount) => {
+  const top = Core.readMp4Boxes(bytes);
+  const moof = top.find(box => box.type === 'moof');
+  const mdat = top.find(box => box.type === 'mdat');
+  const traf = readChildBoxes(bytes, moof).find(box => box.type === 'traf');
+  const truns = readChildBoxes(bytes, traf).filter(box => box.type === 'trun');
+  const sbgp = makeRollSampleGroup(sampleCount);
+  const insertionOffset = traf.offset + traf.size;
+  const updated = concat([bytes.subarray(0, insertionOffset), sbgp, bytes.subarray(insertionOffset)]);
+  const view = new DataView(updated.buffer, updated.byteOffset, updated.byteLength);
+
+  view.setUint32(traf.offset, traf.size + sbgp.byteLength, false);
+  view.setUint32(moof.offset, moof.size + sbgp.byteLength, false);
+  for (const trun of truns) {
+    const dataOffset = trun.offset + trun.headerSize + 8;
+    view.setInt32(dataOffset, view.getInt32(dataOffset, false) + sbgp.byteLength, false);
+  }
+
+  const sidx = top.find(box => box.type === 'sidx');
+  if (sidx) {
+    const sidxStart = sidx.offset + sidx.headerSize;
+    const version = view.getUint32(sidxStart, false) >>> 24;
+    if (version !== 0 && version !== 1) throw new Error('Unexpected fixture sidx version.');
+    const countOffset = sidxStart + 12 + (version === 0 ? 8 : 16) + 2;
+    const referenceCount = view.getUint16(countOffset, false);
+    if (referenceCount !== 1) throw new Error('Expected one fixture sidx reference.');
+    const referenceOffset = countOffset + 2;
+    const reference = view.getUint32(referenceOffset, false);
+    const referencedBytes = reference & 0x7fffffff;
+    if (referencedBytes !== moof.size + mdat.size) throw new Error('Unexpected fixture sidx reference size.');
+    view.setUint32(referenceOffset, ((reference & 0x80000000) | (referencedBytes + sbgp.byteLength)) >>> 0, false);
+  }
+
+  return { bytes: updated, sbgp };
+};
+
 const makeFmp4Init = () => {
   const avcEntry = makeBox('avc1', new Uint8Array(78));
   const stsdPayload = new Uint8Array(8 + avcEntry.byteLength);
@@ -246,9 +302,11 @@ describe('HLS playlist parsing and support boundaries', () => {
   });
 
   test.each([
-    ['AES-128', 'HLS_ENCRYPTED'],
     ['SAMPLE-AES', 'HLS_ENCRYPTED'],
-  ])('rejects %s encryption', (method, code) => {
+    ['SAMPLE-AES-CTR', 'HLS_ENCRYPTED'],
+    ['AES-128,KEYFORMAT="com.apple.streamingkeydelivery"', 'HLS_ENCRYPTED'],
+    ['SAMPLE-AES,KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"', 'HLS_ENCRYPTED'],
+  ])('rejects DRM or sample encryption %s', (method, code) => {
     try {
       Core.parseMediaPlaylist(mediaText([
         `#EXT-X-KEY:METHOD=${method},URI="key.bin"`,
@@ -259,6 +317,50 @@ describe('HLS playlist parsing and support boundaries', () => {
       expect(error.code).toBe(code);
       expect(error.message).not.toContain('key.bin');
     }
+  });
+
+  test('parses AES-128 keys with sequence-derived and explicit IVs', () => {
+    const playlist = Core.parseMediaPlaylist(mediaText([
+      '#EXT-X-MEDIA-SEQUENCE:258',
+      '#EXT-X-KEY:METHOD=AES-128,URI="keys/k1.bin"',
+      '#EXTINF:4.0,', 'a.ts',
+      '#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example/k2",IV=0x000102030405060708090A0B0C0D0E0F',
+      '#EXTINF:4.0,', 'b.ts',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:4.0,', 'c.ts',
+    ].join('\n')), 'https://media.example/path/index.m3u8');
+
+    expect(playlist.encrypted).toBe(true);
+    const [a, b, c] = playlist.segments;
+    expect(a.sequence).toBe(258);
+    expect(a.key.url).toBe('https://media.example/path/keys/k1.bin');
+    expect(Array.from(a.key.iv)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]);
+    expect(b.key.url).toBe('https://keys.example/k2');
+    expect(Array.from(b.key.iv)).toEqual(Array.from({ length: 16 }, (_, i) => i));
+    expect(c.key).toBeNull();
+    expect(c.sequence).toBe(260);
+  });
+
+  test('accepts identity AES-128 session keys but rejects DRM session keys', () => {
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-SESSION-KEY:METHOD=AES-128,URI="key.bin"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="avc1.4d401f,mp4a.40.2"',
+      'video.m3u8',
+    ];
+    expect(Core.parseMasterPlaylist(master.join('\n'), 'https://media.example/master.m3u8')).toHaveLength(1);
+    master[1] = '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://key",KEYFORMAT="com.apple.streamingkeydelivery"';
+    expect(() => Core.parseMasterPlaylist(master.join('\n'), 'https://media.example/master.m3u8'))
+      .toThrow(expect.objectContaining({ code: 'HLS_ENCRYPTED' }));
+  });
+
+  test('rejects malformed AES-128 declarations', () => {
+    const parse = lines => Core.parseMediaPlaylist(mediaText(lines.join('\n')), 'https://media.example/index.m3u8');
+    expect(() => parse(['#EXT-X-KEY:METHOD=AES-128', '#EXTINF:4.0,', 'a.ts'])).toThrow(/key has no URL/);
+    expect(() => parse(['#EXT-X-KEY:METHOD=AES-128,URI="k",IV=1234', '#EXTINF:4.0,', 'a.ts'])).toThrow(/IV is malformed/);
+    expect(() => parse(['#EXT-X-KEY:METHOD=AES-128,URI="k"', '#EXT-X-MAP:URI="init.mp4"', '#EXTINF:4.0,', 'a.m4s']))
+      .toThrow(/explicit IV/);
+    expect(() => parse(['#EXTINF:4.0,', 'a.ts', '#EXT-X-MEDIA-SEQUENCE:5'])).toThrow(/media sequence/i);
   });
 
   test('rejects live playlists and playlists with missing media segments', () => {
@@ -367,6 +469,65 @@ describe('bounded HLS media processing', () => {
     expect(ensureRefererRule).toHaveBeenCalledTimes(1);
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(waitFn).not.toHaveBeenCalled();
+  });
+
+  describe('stalled request timeout', () => {
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const ok = () => ({ status: 200, ok: true, headers: new Map() });
+    const never = () => new Promise(() => {});
+
+    test('abandons a stalled request and retries it', async () => {
+      const signals = [];
+      const fetchImpl = jest.fn(async (url, init) => {
+        signals.push(init.signal);
+        return fetchImpl.mock.calls.length === 1 ? never() : ok();
+      });
+      const waitFn = jest.fn(async () => {});
+      const result = await Core.requestWithRetry('https://cdn.example/a.ts', {}, {
+        fetchImpl, waitFn, stallTimeoutMs: 20, processResponse: async () => 'done',
+      });
+      expect(result).toBe('done');
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(signals[0].aborted).toBe(true);
+      expect(waitFn).toHaveBeenCalledTimes(1);
+    });
+
+    test('fails with a timeout error after every attempt stalls', async () => {
+      const fetchImpl = jest.fn(never);
+      await expect(Core.requestWithRetry('https://cdn.example/a.ts?token=secret', {}, {
+        fetchImpl, waitFn: async () => {}, stallTimeoutMs: 10,
+      })).rejects.toMatchObject({ code: 'HLS_NETWORK', message: expect.stringMatching(/timed out/) });
+      expect(fetchImpl).toHaveBeenCalledTimes(3);
+    });
+
+    test('times out a body that stops sending data', async () => {
+      const fetchImpl = jest.fn(async () => ok());
+      await expect(Core.requestWithRetry('https://cdn.example/a.ts', {}, {
+        fetchImpl, waitFn: async () => {}, attempts: 1, stallTimeoutMs: 20,
+        processResponse: async (response, url, { touch }) => { touch(); return never(); },
+      })).rejects.toMatchObject({ code: 'HLS_NETWORK', message: expect.stringMatching(/timed out/) });
+    });
+
+    test('keeps a slow but progressing body alive past the stall window', async () => {
+      const fetchImpl = jest.fn(async () => ok());
+      const result = await Core.requestWithRetry('https://cdn.example/a.ts', {}, {
+        fetchImpl, waitFn: async () => {}, attempts: 1, stallTimeoutMs: 40,
+        processResponse: async (response, url, { touch }) => {
+          for (let i = 0; i < 6; i++) { await sleep(15); touch(); }
+          return 'complete';
+        },
+      });
+      expect(result).toBe('complete');
+    });
+
+    test('reports user cancellation, not a timeout, while a request is pending', async () => {
+      const controller = new AbortController();
+      const pending = Core.requestWithRetry('https://cdn.example/a.ts', { signal: controller.signal }, {
+        fetchImpl: never, waitFn: async () => {}, stallTimeoutMs: 1000,
+      });
+      setTimeout(() => controller.abort(), 5);
+      await expect(pending).rejects.toMatchObject({ code: 'HLS_CANCELLED' });
+    });
   });
 
   test('converts a real H.264/AAC transport-stream fixture into valid fragmented MP4 chunks', async () => {
@@ -599,6 +760,73 @@ describe('bounded HLS media processing', () => {
     expect(times).toEqual([...times].sort((left, right) => left - right));
     expect(output).toHaveLength(8);
     expect(offset).toBe(result.bytes);
+  });
+
+  test('preserves a roll sample group on a separate AAC fragment', async () => {
+    const readFixture = name => new Uint8Array(fs.readFileSync(path.join(separateAvFixtureDir, name)));
+    const video = Core.parseMediaPlaylist(fs.readFileSync(path.join(separateAvFixtureDir, 'video.m3u8'), 'utf8'),
+      'https://fixture.example/video.m3u8');
+    const audio = Core.parseMediaPlaylist(fs.readFileSync(path.join(separateAvFixtureDir, 'audio.m3u8'), 'utf8'),
+      'https://fixture.example/audio.m3u8');
+    const originalAudioFragment = readFixture('audio-00.m4s');
+    const sampleCount = getSeparateFragmentSampleCount(originalAudioFragment);
+    const groupedAudio = addRollSampleGroupToSeparateFragment(originalAudioFragment, sampleCount);
+    const output = [];
+
+    await Core.downloadSeparateFmp4Playlists(video, audio, {
+      fetchBytes: async url => {
+        const filename = new URL(url).pathname.split('/').pop();
+        return filename === 'audio-00.m4s' ? groupedAudio.bytes.slice() : readFixture(filename);
+      },
+      appendChunk: async bytes => output.push(bytes.slice()),
+    });
+
+    const groupedOutputFragments = output.slice(1).filter(fragment => {
+      if (readSeparateFragmentInfo(fragment).trackId !== 2) return false;
+      const moof = Core.readMp4Boxes(fragment).find(box => box.type === 'moof');
+      const traf = readChildBoxes(fragment, moof).find(box => box.type === 'traf');
+      return readChildBoxes(fragment, traf).some(box => box.type === 'sbgp');
+    });
+    expect(groupedOutputFragments).toHaveLength(1);
+    const outputMoof = Core.readMp4Boxes(groupedOutputFragments[0]).find(box => box.type === 'moof');
+    const outputTraf = readChildBoxes(groupedOutputFragments[0], outputMoof).find(box => box.type === 'traf');
+    const outputSbgp = readChildBoxes(groupedOutputFragments[0], outputTraf).find(box => box.type === 'sbgp');
+    const groupPayload = outputSbgp.offset + outputSbgp.headerSize;
+    const groupView = new DataView(groupedOutputFragments[0].buffer,
+      groupedOutputFragments[0].byteOffset, groupedOutputFragments[0].byteLength);
+    expect(String.fromCharCode(...groupedOutputFragments[0].subarray(groupPayload + 4, groupPayload + 8))).toBe('roll');
+    expect(groupView.getUint32(groupPayload + 8, false)).toBe(1);
+    expect(groupView.getUint32(groupPayload + 12, false)).toBe(sampleCount);
+    expect(groupView.getUint32(groupPayload + 16, false)).toBe(1);
+    expect(groupedOutputFragments[0].subarray(outputSbgp.offset, outputSbgp.offset + outputSbgp.size))
+      .toEqual(groupedAudio.sbgp);
+  });
+
+  test('rejects a roll sample group whose audio sample count does not match', async () => {
+    const readFixture = name => new Uint8Array(fs.readFileSync(path.join(separateAvFixtureDir, name)));
+    const video = Core.parseMediaPlaylist(fs.readFileSync(path.join(separateAvFixtureDir, 'video.m3u8'), 'utf8'),
+      'https://fixture.example/video.m3u8');
+    const audio = Core.parseMediaPlaylist(fs.readFileSync(path.join(separateAvFixtureDir, 'audio.m3u8'), 'utf8'),
+      'https://fixture.example/audio.m3u8');
+    const originalAudioFragment = readFixture('audio-00.m4s');
+    const mismatchedSampleCount = getSeparateFragmentSampleCount(originalAudioFragment) - 1;
+    const groupedAudio = addRollSampleGroupToSeparateFragment(originalAudioFragment, mismatchedSampleCount);
+    let caught;
+
+    try {
+      await Core.downloadSeparateFmp4Playlists(video, audio, {
+        fetchBytes: async url => {
+          const filename = new URL(url).pathname.split('/').pop();
+          return filename === 'audio-00.m4s' ? groupedAudio.bytes.slice() : readFixture(filename);
+        },
+        appendChunk: jest.fn(async () => {}),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toMatchObject({ code: 'HLS_UNSUPPORTED', hlsAudioFallback: true });
+    expect(caught.message).toMatch(/sample groups do not match the fragment sample count/i);
   });
 
   test('normalizes a size-zero separate-rendition mdat and keeps later fragments visible', async () => {
@@ -845,6 +1073,89 @@ describe('bounded HLS media processing', () => {
     expect(requests).toHaveLength(2);
     expect(requests.every(url => url.endsWith('-init.mp4'))).toBe(true);
     expect(appendChunk).not.toHaveBeenCalled();
+  });
+
+  describe('AES-128 decryption', () => {
+    const { webcrypto } = require('crypto');
+    const subtle = webcrypto.subtle;
+    const keyBytes = Uint8Array.from({ length: 16 }, (_, i) => 0xa0 + i);
+    const encrypt = async (bytes, iv, key = keyBytes) => {
+      const cryptoKey = await subtle.importKey('raw', key, { name: 'AES-CBC' }, false, ['encrypt']);
+      return new Uint8Array(await subtle.encrypt({ name: 'AES-CBC', iv }, cryptoKey, bytes));
+    };
+
+    test('decrypts AES-128 transport-stream segments and fetches each key once', async () => {
+      const playlist = Core.parseMediaPlaylist(mediaText([
+        '#EXT-X-MEDIA-SEQUENCE:7',
+        '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+        '#EXTINF:9,', 'smoke.ts',
+      ].join('\n')), 'https://cdn.example/index.m3u8');
+      const encrypted = await encrypt(fixture, playlist.segments[0].key.iv);
+      const fetchKey = jest.fn(async () => keyBytes.slice());
+      const chunks = [];
+      const result = await Core.downloadMediaPlaylist(playlist, {
+        muxjs: createMux(),
+        subtle,
+        fetchKey,
+        fetchBytes: async url => {
+          expect(url).toBe('https://cdn.example/smoke.ts');
+          return encrypted.slice();
+        },
+        appendChunk: async bytes => chunks.push(bytes.slice()),
+      });
+
+      expect(fetchKey).toHaveBeenCalledTimes(1);
+      expect(fetchKey.mock.calls[0][0]).toBe('https://cdn.example/key.bin');
+      expect(result).toMatchObject({ container: 'ts', segments: 1, mediaSegments: 1 });
+      expect(Core.validateFmp4Output(chunks)).toMatchObject({ bytes: result.bytes });
+    });
+
+    test('decrypts an encrypted fMP4 initialization section and media segments', async () => {
+      const init = makeFmp4Init();
+      const fragment = concat([makeBox('moof', new Uint8Array([0, 0, 0, 0])), makeBox('mdat', new Uint8Array([1, 2, 3, 4]))]);
+      const playlist = Core.parseMediaPlaylist(mediaText([
+        '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x0F0E0D0C0B0A09080706050403020100',
+        '#EXT-X-MAP:URI="init.mp4"',
+        '#EXTINF:1,', '0.m4s',
+        '#EXTINF:1,', '1.m4s',
+      ].join('\n')), 'https://cdn.example/index.m3u8');
+      const iv = playlist.segments[0].key.iv;
+      const encryptedInit = await encrypt(init, iv);
+      const encryptedFragment = await encrypt(fragment, iv);
+      const fetchBytes = jest.fn(async url => (url.endsWith('key.bin') ? keyBytes : url.endsWith('init.mp4') ? encryptedInit : encryptedFragment).slice());
+      const output = [];
+      const result = await Core.downloadMediaPlaylist(playlist, {
+        subtle,
+        fetchBytes,
+        appendChunk: async bytes => output.push(bytes.slice()),
+      });
+
+      // Without fetchKey, the key is requested through fetchBytes.
+      expect(fetchBytes.mock.calls.filter(call => call[0].endsWith('key.bin'))).toHaveLength(1);
+      expect(result.segments).toBe(2);
+      expect(Array.from(output[0])).toEqual(Array.from(init));
+      expect(Core.validateFmp4Output(output).mediaSegments).toBe(2);
+    });
+
+    test('reports wrong keys and invalid key lengths without leaking URLs', async () => {
+      const playlist = Core.parseMediaPlaylist(mediaText([
+        '#EXT-X-KEY:METHOD=AES-128,URI="secret-key.bin?token=abc"',
+        '#EXTINF:9,', 'smoke.ts',
+      ].join('\n')), 'https://cdn.example/index.m3u8');
+      const encrypted = await encrypt(fixture, playlist.segments[0].key.iv);
+      const base = { muxjs: createMux(), subtle, fetchBytes: async () => encrypted.slice(), appendChunk: async () => {} };
+
+      const wrongKey = Core.downloadMediaPlaylist(playlist, { ...base, fetchKey: async () => new Uint8Array(16) });
+      await expect(wrongKey).rejects.toMatchObject({ code: 'HLS_DECRYPT' });
+      await wrongKey.catch(error => expect(error.message).not.toMatch(/secret|token/));
+
+      await expect(Core.downloadMediaPlaylist(playlist, { ...base, fetchKey: async () => new Uint8Array(32) }))
+        .rejects.toMatchObject({ code: 'HLS_ENCRYPTED' });
+
+      await expect(Core.downloadMediaPlaylist(playlist, {
+        ...base, fetchKey: async () => keyBytes.slice(), fetchBytes: async () => encrypted.slice(1),
+      })).rejects.toMatchObject({ code: 'HLS_DECRYPT' });
+    });
   });
 
   test('downloads fMP4 segments in bounded batches and preserves playlist order', async () => {
