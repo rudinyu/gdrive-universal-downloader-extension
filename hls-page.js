@@ -89,7 +89,7 @@
     try { await Platform.rules.removeSessionRules(ids); } catch { /* best-effort cleanup */ }
   };
 
-  const readBounded = async (response, maxBytes, signal) => {
+  const readBounded = async (response, maxBytes, signal, touch) => {
     const declaredLength = Number(response.headers.get('content-length'));
     if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
       response.body?.cancel();
@@ -108,6 +108,7 @@
         assertNotCancelled(signal);
         const { done, value } = await reader.read();
         if (done) break;
+        touch?.();
         length += value.byteLength;
         if (length > maxBytes) {
           await reader.cancel();
@@ -156,7 +157,7 @@
           return Platform.network.fetch(target, { ...options, credentials: 'omit' });
         }
       },
-      processResponse: async response => {
+      processResponse: async (response, _url, attempt) => {
         if (response.status === 206 && !range) throw new Core.HlsError('The server returned an unexpected partial response.', 'HLS_HTTP');
         if (range) {
           const contentRange = response.headers.get('content-range') || '';
@@ -165,7 +166,7 @@
           }
         }
         const finalUrl = Core.resolveHttpUrl(response.url || safeUrl, safeUrl, 'redirected resource');
-        const bytes = await readBounded(response, maxBytes, signal);
+        const bytes = await readBounded(response, maxBytes, signal, attempt?.touch);
         if (range && bytes.byteLength !== range.length) throw new Core.HlsError('A byte-range response had the wrong length.', 'HLS_MALFORMED');
         return { bytes, url: finalUrl, contentType: response.headers.get('content-type') || '' };
       },

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GDrive Universal Downloader",
-  "version": "3.8.2.1",
-  "version_name": "3.9.0-beta.1",
+  "version": "3.8.2.2",
+  "version_name": "3.9.0-beta.2",
   "browser_specific_settings": {
     "gecko": {
       "id": "gdrive-universal-downloader@extension",

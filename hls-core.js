@@ -15,6 +15,10 @@
     MAX_OUTPUT_BYTES: 192 * 1024 * 1024,
     MAX_OPFS_OUTPUT_BYTES: 4 * 1024 * 1024 * 1024,
     CONCURRENCY: 4,
+    // A request fails (and is retried) when no response or body data arrives
+    // for this long. Measured per stall, not per request, so large segments on
+    // slow links still finish while a hung CDN connection is abandoned.
+    REQUEST_STALL_MS: 30 * 1000,
   });
 
   class HlsError extends Error {
@@ -1168,6 +1172,15 @@
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 
+  // Settles with `promise`, or rejects as soon as `signal` aborts, even when the
+  // underlying fetch or body reader ignores the signal.
+  const untilAborted = (promise, signal) => new Promise((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('The request was aborted.', 'AbortError'));
+    if (signal.aborted) { onAbort(); return; }
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+
   const requestWithRetry = async (url, requestInit = {}, options = {}) => {
     const safeUrl = resolveHttpUrl(url, options.baseUrl || url, 'playlist or segment');
     const fetchImpl = options.fetchImpl || globalThis.fetch;
@@ -1175,14 +1188,30 @@
     const ensureRefererRule = options.ensureRefererRule || (() => Promise.resolve());
     const waitFn = options.waitFn || waitForRetry;
     const attempts = Math.max(1, Math.min(5, Number(options.attempts) || 3));
+    const requestedStall = Number(options.stallTimeoutMs);
+    const stallTimeoutMs = Number.isFinite(requestedStall) && requestedStall > 0 ? requestedStall : LIMITS.REQUEST_STALL_MS;
+    const outerSignal = requestInit.signal;
     if (typeof fetchImpl !== 'function') fail('Network fetch is unavailable.', 'HLS_NETWORK');
 
     for (let attempt = 0; attempt < attempts; attempt++) {
-      if (requestInit.signal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
+      if (outerSignal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
       let response = null;
+      const attemptController = new AbortController();
+      let timedOut = false;
+      let stallTimer = null;
+      const touch = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => { timedOut = true; attemptController.abort(); }, stallTimeoutMs);
+      };
+      const onOuterAbort = () => attemptController.abort();
+      outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
       try {
         await ensureRefererRule(safeUrl);
-        response = await fetchImpl(safeUrl, requestInit);
+        touch();
+        const pendingFetch = Promise.resolve(fetchImpl(safeUrl, { ...requestInit, signal: attemptController.signal }));
+        pendingFetch.catch(() => {});
+        response = await untilAborted(pendingFetch, attemptController.signal);
+        touch();
         if (response.status >= 300 && response.status < 400) {
           fail('HLS redirects are not supported by this downloader.', 'HLS_REDIRECT');
         }
@@ -1190,13 +1219,17 @@
           if (attempt + 1 >= attempts) throw statusError(response.status);
           const delayMs = retryDelay(response, attempt, options.random || Math.random);
           response.body?.cancel?.();
-          await waitFn(delayMs, requestInit.signal);
+          clearTimeout(stallTimer);
+          await waitFn(delayMs, outerSignal);
           continue;
         }
         if (!response.ok) throw statusError(response.status);
-        return await processResponse(response, safeUrl);
-      } catch (error) {
-        if (requestInit.signal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
+        return await untilAborted(processResponse(response, safeUrl, { touch, signal: attemptController.signal }), attemptController.signal);
+      } catch (caught) {
+        clearTimeout(stallTimer);
+        let error = caught;
+        if (outerSignal?.aborted) fail('Download cancelled.', 'HLS_CANCELLED');
+        if (timedOut) error = new HlsError('A network request stalled and timed out.', 'HLS_NETWORK');
         if (error?.code === 'HLS_PERMISSION') throw new HlsError(error.message, 'HLS_PERMISSION');
         if (error instanceof HlsError && error.code !== 'HLS_NETWORK') throw error;
         response?.body?.cancel?.();
@@ -1204,7 +1237,10 @@
           if (error instanceof HlsError) throw error;
           fail('Network request failed after retries. The site or CDN may block extension fetches.', 'HLS_NETWORK');
         }
-        await waitFn(retryDelay(null, attempt, options.random || Math.random), requestInit.signal);
+        await waitFn(retryDelay(null, attempt, options.random || Math.random), outerSignal);
+      } finally {
+        clearTimeout(stallTimer);
+        outerSignal?.removeEventListener('abort', onOuterAbort);
       }
     }
     fail('Network request failed.', 'HLS_NETWORK');

@@ -471,6 +471,65 @@ describe('bounded HLS media processing', () => {
     expect(waitFn).not.toHaveBeenCalled();
   });
 
+  describe('stalled request timeout', () => {
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const ok = () => ({ status: 200, ok: true, headers: new Map() });
+    const never = () => new Promise(() => {});
+
+    test('abandons a stalled request and retries it', async () => {
+      const signals = [];
+      const fetchImpl = jest.fn(async (url, init) => {
+        signals.push(init.signal);
+        return fetchImpl.mock.calls.length === 1 ? never() : ok();
+      });
+      const waitFn = jest.fn(async () => {});
+      const result = await Core.requestWithRetry('https://cdn.example/a.ts', {}, {
+        fetchImpl, waitFn, stallTimeoutMs: 20, processResponse: async () => 'done',
+      });
+      expect(result).toBe('done');
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(signals[0].aborted).toBe(true);
+      expect(waitFn).toHaveBeenCalledTimes(1);
+    });
+
+    test('fails with a timeout error after every attempt stalls', async () => {
+      const fetchImpl = jest.fn(never);
+      await expect(Core.requestWithRetry('https://cdn.example/a.ts?token=secret', {}, {
+        fetchImpl, waitFn: async () => {}, stallTimeoutMs: 10,
+      })).rejects.toMatchObject({ code: 'HLS_NETWORK', message: expect.stringMatching(/timed out/) });
+      expect(fetchImpl).toHaveBeenCalledTimes(3);
+    });
+
+    test('times out a body that stops sending data', async () => {
+      const fetchImpl = jest.fn(async () => ok());
+      await expect(Core.requestWithRetry('https://cdn.example/a.ts', {}, {
+        fetchImpl, waitFn: async () => {}, attempts: 1, stallTimeoutMs: 20,
+        processResponse: async (response, url, { touch }) => { touch(); return never(); },
+      })).rejects.toMatchObject({ code: 'HLS_NETWORK', message: expect.stringMatching(/timed out/) });
+    });
+
+    test('keeps a slow but progressing body alive past the stall window', async () => {
+      const fetchImpl = jest.fn(async () => ok());
+      const result = await Core.requestWithRetry('https://cdn.example/a.ts', {}, {
+        fetchImpl, waitFn: async () => {}, attempts: 1, stallTimeoutMs: 40,
+        processResponse: async (response, url, { touch }) => {
+          for (let i = 0; i < 6; i++) { await sleep(15); touch(); }
+          return 'complete';
+        },
+      });
+      expect(result).toBe('complete');
+    });
+
+    test('reports user cancellation, not a timeout, while a request is pending', async () => {
+      const controller = new AbortController();
+      const pending = Core.requestWithRetry('https://cdn.example/a.ts', { signal: controller.signal }, {
+        fetchImpl: never, waitFn: async () => {}, stallTimeoutMs: 1000,
+      });
+      setTimeout(() => controller.abort(), 5);
+      await expect(pending).rejects.toMatchObject({ code: 'HLS_CANCELLED' });
+    });
+  });
+
   test('converts a real H.264/AAC transport-stream fixture into valid fragmented MP4 chunks', async () => {
     const muxjs = createMux();
     const chunks = [];
