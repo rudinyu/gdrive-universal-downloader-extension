@@ -4,7 +4,7 @@
 # Example: ./bump-version.sh 3.6.0 "Fix image detection" "- Fixed foo\n- Fixed bar"
 set -euo pipefail
 
-NEW="$1"
+NEW="${1:-}"
 TITLE="${2:-v$NEW}"
 NOTES="${3:-}"
 
