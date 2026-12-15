@@ -25,6 +25,7 @@
     #status { min-height: 24px; margin-top: 12px; color: #d5dcf0; }
     #status.error { color: #ff9e9e; }
     #status.ok { color: #8bdaa0; }
+    #drmVideo { display: block; width: 100%; margin-top: 16px; border-radius: 8px; background: #000; }
     .note { margin-top: 22px; padding: 12px; border-left: 3px solid #ce9b3d; background: #282315; color: #e2ca9a; font-size: 12px; }
     .hidden { display: none !important; }
   </style>
@@ -54,12 +55,14 @@
     <progress id="progress" max="100" value="0" class="hidden"></progress>
     <div id="progressLabel"></div>
     <div id="status" role="status" aria-live="polite">Loading playlist…</div>
-    <div class="note">Only finished HLS playlists are supported. Standard AES-128 encrypted streams are decrypted locally; DRM (Widevine, FairPlay, PlayReady) and SAMPLE-AES, redirects, and some codec or playlist features are rejected. Compatible separate audio is combined when possible; if it cannot be combined, the video can still download without audio. Access can still be blocked by the site or CDN’s CORS, cookie, or referer rules; keep this tab open until the download finishes.</div>
+    <video id="drmVideo" class="hidden" controls playsinline></video>
+    <div class="note">Only finished HLS playlists are supported. Standard AES-128 encrypted streams are decrypted locally. DRM-protected streams (Widevine, FairPlay, PlayReady) play in this tab and the decrypted output is recorded and saved as a file. SAMPLE-AES, redirects, and some codec or playlist features are rejected. Compatible separate audio is combined when possible; if it cannot be combined, the video can still download without audio. Access can still be blocked by the site or CDN’s CORS, cookie, or referer rules; keep this tab open until the download finishes.</div>
   </main>
   <script src="lib/mux.js"></script>
   <script src="hls-core.js"></script>
   <script src="hls-storage.js"></script>
   <script src="hls-platform.js"></script>
+  <script src="drm.js"></script>
   <script src="hls-page.js"></script>
 </body>
 </html>

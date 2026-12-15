@@ -25,7 +25,7 @@ jobs:
           ZIP_NAME="gdrive-universal-downloader-v${{ steps.version.outputs.VERSION }}.zip"
           cp chrome.zip "$ZIP_NAME"
           unzip -tq "$ZIP_NAME"
-          for member in LICENSE hls.html hls-core.js hls-page.js hls-platform.js hls-storage.js lib/mux.js lib/MUX_JS_LICENSE.txt; do
+          for member in LICENSE hls.html hls-core.js hls-page.js hls-platform.js hls-storage.js drm.js lib/mux.js lib/MUX_JS_LICENSE.txt; do
             if ! unzip -Z -1 "$ZIP_NAME" | grep -F -x -- "$member" >/dev/null; then
               echo "Release archive is missing required package member: $member" >&2
               exit 1

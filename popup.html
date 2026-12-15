@@ -219,6 +219,8 @@
     .resource-help { margin: 0 0 7px; color: #8290ad; font-size: 10px; line-height: 1.4; }
     .hls-manual-toggle { display: inline-flex; align-items: center; gap: 4px; margin-top: 3px; color: #aab5d0; cursor: pointer; }
     .hls-manual-toggle input { margin: 0; }
+    .hls-license-row { display: block; margin-top: 5px; color: #aab5d0; }
+    .hls-license-row input { width: 100%; margin-top: 2px; padding: 5px 7px; border: 1px solid #3b4868; border-radius: 6px; background: #0e1424; color: #e6e9f2; font: inherit; }
     .resource-controls {
       display: flex;
       align-items: center;
@@ -343,6 +345,7 @@
       <div class="resource-help" id="hlsPickerHint" style="display:none">
         <div>Keep one HLS playlist selected by itself. It starts at the highest supported quality using the page title as the filename.</div>
         <label class="hls-manual-toggle"><input type="checkbox" id="hlsManualOptions"> Choose quality and filename first</label>
+        <label class="hls-license-row">DRM license URL (optional)<input type="text" id="hlsLicenseUrl" placeholder="https://license.example/getLicense" autocomplete="off" spellcheck="false"></label>
       </div>
       <div class="resource-controls">
         <span class="resource-count" id="resourceCount">0 selected</span>

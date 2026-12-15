@@ -4,6 +4,7 @@
 
   const Core = window.GUDHlsCore;
   const Platform = window.GUDHlsPlatform;
+  const Drm = window.GUDHlsDrm;
   const Storage = Platform?.storage;
   const sourceLabel = document.getElementById('sourceLabel');
   const filenameInput = document.getElementById('filenameInput');
@@ -15,6 +16,7 @@
   const progress = document.getElementById('progress');
   const progressLabel = document.getElementById('progressLabel');
   const status = document.getElementById('status');
+  const drmVideo = document.getElementById('drmVideo');
 
   const jobId = new URLSearchParams(location.search).get('job') || '';
   let job = null;
@@ -23,6 +25,7 @@
   let selectedVariant = null;
   let pendingPlaylist = null;
   let pendingPlaylistUrl = null;
+  let pendingDrmUrl = null;
   let busy = false;
   let autoStartTriggered = false;
   const refererRules = new Map();
@@ -192,10 +195,17 @@
   };
 
   const parseSupportedMediaPlaylist = (text, url) => {
-    const playlist = Core.parseMediaPlaylist(text, url);
-    const reason = Core.mediaPlaylistUnsupportedReason(playlist);
-    if (reason) throw new Core.HlsError(reason, 'HLS_UNSUPPORTED');
-    return playlist;
+    try {
+      const playlist = Core.parseMediaPlaylist(text, url);
+      const reason = Core.mediaPlaylistUnsupportedReason(playlist);
+      if (reason) throw new Core.HlsError(reason, 'HLS_UNSUPPORTED');
+      return playlist;
+    } catch (error) {
+      // Remember which media URL needs DRM playback so the capture can run
+      // from the exact playlist instead of re-fetching it later.
+      if (error?.code === 'HLS_ENCRYPTED') error.drmMediaUrl = url;
+      throw error;
+    }
   };
 
   const maybeAutoStart = () => {
@@ -290,7 +300,18 @@
       if (displayVariants(variants)) maybeAutoStart();
       return;
     }
-    pendingPlaylist = parseSupportedMediaPlaylist(result.text, result.url);
+    try {
+      pendingPlaylist = parseSupportedMediaPlaylist(result.text, result.url);
+    } catch (error) {
+      if (error?.code !== 'HLS_ENCRYPTED' || !Drm) throw error;
+      pendingDrmUrl = error.drmMediaUrl || result.url;
+      setStatus(job.autoStart === false
+        ? 'DRM-protected playlist ready. Start the capture to record the decrypted playback.'
+        : 'DRM-protected playlist ready. Starting capture…');
+      startBtn.disabled = false;
+      maybeAutoStart();
+      return;
+    }
     setStatus(job.autoStart === false
       ? `${pendingPlaylist.segments.length.toLocaleString()} finished segments are ready.`
       : 'Playlist is ready. Starting download…');
@@ -364,6 +385,40 @@
     }
   };
 
+  // DRM-protected playlists yield no ciphertext bytes to download, so the
+  // browser decodes them during real playback and MediaRecorder records the
+  // decrypted output. The recording is saved through the same downloads flow
+  // as a normal MP4.
+  const captureDrmOutput = async (mediaUrl, signal) => {
+    if (!drmVideo) throw new Core.HlsError('The DRM capture video element could not be loaded.', 'HLS_PLATFORM');
+    drmVideo.classList.remove('hidden');
+    try {
+      const capture = await Drm.captureProtectedContent({
+        video: drmVideo,
+        mediaUrl,
+        licenseUrl: job.licenseUrl || '',
+        filename: filenameInput.value,
+        signal,
+        onStatus: setStatus,
+        onProgress: ({ capturedSeconds, duration }) => {
+          progress.value = duration > 0 ? Math.min(100, Math.round((capturedSeconds / duration) * 100)) : 0;
+          progressLabel.textContent = duration > 0
+            ? `Recording decrypted playback · ${Math.floor(capturedSeconds)}s / ${Math.floor(duration)}s`
+            : 'Recording decrypted playback…';
+        },
+      });
+      filenameInput.value = capture.filename;
+      setStatus('Saving the recorded file…');
+      await finishDownload(capture.blob, capture.filename, signal);
+      await Storage.deleteJob(jobId);
+      progress.value = 100;
+      setStatus(`Decrypted playback saved as ${capture.filename}.`, 'ok');
+      progressLabel.textContent = formatBytes(capture.bytes);
+    } finally {
+      drmVideo.classList.add('hidden');
+    }
+  };
+
   const start = async () => {
     if (busy) return;
     busy = true;
@@ -387,6 +442,13 @@
       heartbeatTimer = window.setInterval(() => {
         void Storage.updateJob(jobId, { heartbeatAt: Date.now() }).catch(() => {});
       }, 60 * 1000);
+      if (pendingDrmUrl) {
+        await captureDrmOutput(pendingDrmUrl, signal);
+        completed = true;
+        controller = null;
+        cancelBtn.disabled = true;
+        return;
+      }
       const outputLimits = {
         fallbackMaxBytes: Core.LIMITS.MAX_OUTPUT_BYTES,
         opfsMaxBytes: Core.LIMITS.MAX_OPFS_OUTPUT_BYTES,
@@ -407,7 +469,17 @@
         const index = Number(variantSelect.value);
         const variant = selectedVariant?.[index];
         if (!variant || Core.variantUnsupportedReason(variant)) throw new Core.HlsError('Choose a supported video variant.', 'HLS_UNSUPPORTED');
-        const prepared = await preparePlaylist(variant.url, signal);
+        let prepared;
+        try {
+          prepared = await preparePlaylist(variant.url, signal);
+        } catch (error) {
+          if (error?.code !== 'HLS_ENCRYPTED' || !Drm) throw error;
+          await captureDrmOutput(error.drmMediaUrl || variant.url, signal);
+          completed = true;
+          controller = null;
+          cancelBtn.disabled = true;
+          return;
+        }
         assertNotCancelled(signal);
         media = prepared.playlist;
         const hasNestedAudioSelection = !!prepared.audioPlaylist || !!prepared.audioError;
@@ -522,7 +594,9 @@
         setStatus('Download cancelled.', 'error');
       } else {
         const knownStorageError = ['HLS_QUOTA', 'HLS_STORAGE'].includes(error?.code);
-        setStatus(error instanceof Core.HlsError || knownStorageError
+        const knownError = error instanceof Core.HlsError || knownStorageError ||
+          !!(Drm?.DrmError && error instanceof Drm.DrmError);
+        setStatus(knownError
           ? error.message
           : 'Download failed. Check that the link is still available and the site permits extension access.', 'error');
         await Storage.updateJob(jobId, { status: 'failed', lastErrorCode: error?.code || 'HLS_ERROR' }).catch(() => {});

@@ -14,7 +14,7 @@ const waitFor = async predicate => {
   throw new Error('Timed out waiting for the HLS page state to update.');
 };
 
-const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', autoStart = true, networkFetchImpl, downloadImpl, separateDownloadImpl }) => {
+const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', autoStart = true, networkFetchImpl, downloadImpl, separateDownloadImpl, drm }) => {
   const requests = [];
   const savedOptions = [];
   const job = { id: jobId, playlistUrl, referer: '', title, status: 'queued', autoStart };
@@ -89,11 +89,13 @@ const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', a
     <input id="filenameInput" type="text">
     <button id="startBtn" disabled>Start download</button>
     <button id="cancelBtn" class="hidden"></button>
-    <progress id="progress" class="hidden"></progress>
+    <progress id="progress" max="100" class="hidden"></progress>
     <div id="progressLabel"></div>
-    <div id="status"></div>`;
+    <div id="status"></div>
+    <video id="drmVideo" class="hidden"></video>`;
   window.GUDHlsCore = Core;
   window.GUDHlsPlatform = platform;
+  if (drm) window.GUDHlsDrm = drm;
   vm.runInNewContext(pageSource, {
     window,
     document,
@@ -123,10 +125,35 @@ const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', a
       else delete URL.revokeObjectURL;
       delete window.GUDHlsCore;
       delete window.GUDHlsPlatform;
+      delete window.GUDHlsDrm;
       document.body.innerHTML = '';
     },
   };
 };
+
+// Minimal GUDHlsDrm stand-in: records the capture options and resolves with a
+// finished recording so hls-page.js can wire the result into downloads.
+const makeFakeDrm = captureCalls => ({
+  DrmError: class DrmError extends Error {
+    constructor(message, code = 'DRM_UNSUPPORTED') {
+      super(message);
+      this.name = 'DrmError';
+      this.code = code;
+    }
+  },
+  captureProtectedContent: jest.fn(async options => {
+    captureCalls.push(options);
+    options.onStatus('Recording the decrypted playback…');
+    options.onProgress({ capturedSeconds: 3, duration: 10 });
+    return {
+      blob: new Blob([new Uint8Array([1, 2, 3])], { type: 'video/webm' }),
+      bytes: 3,
+      filename: 'Stream title.webm',
+      keySystem: 'com.widevine.alpha',
+      mimeType: 'video/webm',
+    };
+  }),
+});
 
 const makeNetworkResponse = (url, status, headers, body) => {
   const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : Uint8Array.from(body);
@@ -391,6 +418,75 @@ test('rejects a protected master playlist before fetching its variant or creatin
     expect(harness.downloadSpy).not.toHaveBeenCalled();
     expect(harness.separateDownloadSpy).not.toHaveBeenCalled();
     expect(harness.platform.downloads.download).not.toHaveBeenCalled();
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('captures a DRM-protected media playlist through playback instead of rejecting it', async () => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174060';
+  const playlistUrl = 'https://cdn.example/protected/index.m3u8';
+  const playlists = new Map([[playlistUrl, [
+    '#EXTM3U',
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="https://cdn.example/key.bin",KEYFORMAT="identity"',
+    '#EXTINF:4,',
+    'segment.m4s',
+    '#EXT-X-ENDLIST',
+  ].join('\n')]]);
+  const captureCalls = [];
+  const harness = mountHlsPage({ jobId, playlistUrl, playlists, drm: makeFakeDrm(captureCalls) });
+
+  try {
+    await waitFor(() => captureCalls.length === 1);
+    const options = captureCalls[0];
+    expect(options.mediaUrl).toBe(playlistUrl);
+    expect(options.video).toBe(document.getElementById('drmVideo'));
+    expect(options.licenseUrl).toBe('');
+    expect(options.filename).toBe('Stream title.mp4');
+    expect(options.signal).toBeDefined();
+    expect(typeof options.onStatus).toBe('function');
+    expect(typeof options.onProgress).toBe('function');
+
+    await waitFor(() => harness.savedOptions.length === 1);
+    expect(harness.savedOptions[0]).toMatchObject({ url: 'blob:extension-output', filename: 'Stream title.webm', saveAs: false });
+    expect(document.getElementById('filenameInput').value).toBe('Stream title.webm');
+    expect(document.getElementById('progress').value).toBe(100);
+    expect(document.getElementById('status').textContent).toBe('Decrypted playback saved as Stream title.webm.');
+    expect(harness.storage.deleteJob).toHaveBeenCalledWith(jobId);
+    expect(harness.downloadSpy).not.toHaveBeenCalled();
+    expect(document.getElementById('drmVideo').classList.contains('hidden')).toBe(true);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('captures a DRM-protected master variant through playback', async () => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174061';
+  const masterUrl = 'https://cdn.example/master.m3u8';
+  const variantUrl = 'https://cdn.example/high/index.m3u8';
+  const playlists = new Map([
+    [masterUrl, [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"',
+      'high/index.m3u8',
+    ].join('\n')],
+    [variantUrl, [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="https://cdn.example/key.bin",KEYFORMAT="identity"',
+      '#EXTINF:4,',
+      'high.m4s',
+      '#EXT-X-ENDLIST',
+    ].join('\n')],
+  ]);
+  const captureCalls = [];
+  const harness = mountHlsPage({ jobId, playlistUrl: masterUrl, playlists, drm: makeFakeDrm(captureCalls) });
+
+  try {
+    await waitFor(() => captureCalls.length === 1);
+    expect(captureCalls[0].mediaUrl).toBe(variantUrl);
+    await waitFor(() => harness.savedOptions.length === 1);
+    expect(harness.savedOptions[0].filename).toBe('Stream title.webm');
+    expect(harness.downloadSpy).not.toHaveBeenCalled();
   } finally {
     harness.cleanup();
   }

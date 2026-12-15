@@ -26,6 +26,7 @@ const youtubeFormatList   = document.getElementById('youtubeFormatList');
 const youtubeFormatLabel  = document.getElementById('youtubeFormatLabel');
 const hlsPickerHint = document.getElementById('hlsPickerHint');
 const hlsManualOptions = document.getElementById('hlsManualOptions');
+const hlsLicenseUrl = document.getElementById('hlsLicenseUrl');
 const resourcePicker = document.getElementById('resourcePicker');
 const resourceList   = document.getElementById('resourceList');
 const resourceCount  = document.getElementById('resourceCount');
@@ -992,6 +993,7 @@ downloadBtn.addEventListener('click', async () => {
         playlistUrl,
         autoStart: !hlsManualOptions?.checked,
         referer: pageReferer,
+        licenseUrl: hlsLicenseUrl?.value.trim() || '',
         title: sanitizeFilename(currentPageTitle || 'video', 'video').replace(/\.[a-z0-9]{2,5}$/i, ''),
         createdAt: Date.now(),
         status: 'queued',
