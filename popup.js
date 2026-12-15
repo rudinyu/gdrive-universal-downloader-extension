@@ -462,6 +462,10 @@ const renderResourcePicker = (resources) => {
   const hasOtherResourceTypes = !!(resources.images?.length || resources.videos?.length || resources.pdfs?.length);
 
   const ICONS = { image: '🖼️', video: '🎬', pdf: '📄', hls: '📡' };
+  // myVideo-style DASH sites serve .mpd manifests that Chrome cannot play
+  // natively; the picker labels them, and the download handler routes them to
+  // the page-player recording flow in hls-page.js.
+  const isDashSource = src => /\.mpd(?:[?#]|$)/i.test(src);
 
   const renderSection = (items, mediaType, title) => {
     if (items.length === 0) return;
@@ -471,7 +475,9 @@ const renderResourcePicker = (resources) => {
     resourceList.appendChild(header);
 
     items.forEach((item, i) => {
-      const filename = mediaType === 'hls' ? `HLS playlist ${i + 1}.m3u8` : getFilenameFromUrl(item.src, mediaType, i);
+      const filename = mediaType === 'hls'
+        ? (isDashSource(item.src) ? `DASH manifest ${i + 1}.mpd` : `HLS playlist ${i + 1}.m3u8`)
+        : getFilenameFromUrl(item.src, mediaType, i);
       const div = document.createElement('div');
       div.className   = 'resource-item';
       div.dataset.src      = item.src;
@@ -505,26 +511,31 @@ const renderResourcePicker = (resources) => {
       } else if (mediaType === 'hls') {
         try {
           const parsed = new URL(item.src);
-          const rawParts = parsed.pathname.split('/').filter(Boolean).map(part => {
-            try { return decodeURIComponent(part); } catch { return part; }
-          });
-          const roleParts = rawParts.join('/').toLowerCase();
-          const role = /(^|[\/_-])audio(s)?([\/_-]|\.|$)|sound|aac/.test(roleParts)
-            ? 'Audio rendition'
-            : /(^|[\/_-])(video(s)?|variant(s)?|quality)([\/_-]|\.|$)/.test(roleParts)
-              ? 'Video playlist'
-              : /(^|[\/_-])(master|manifest|multivariant|main)([\/_-]|\.|$)/.test(roleParts)
-                ? 'Master playlist'
-                : 'HLS playlist';
-          const safeParts = rawParts.slice(-3).map(part => {
-            const normalized = part.toLowerCase();
-            const looksLikePlaylist = /^(?:master|main|manifest|multivariant|playlist|index|hls|audio|sound|aac|video|videos|variant|variants|quality|stream|streams)(?:[-_.](?:[a-z]{2,3}|\d{3,4}p|\d+))?(?:\.m3u8)?$/.test(normalized) ||
-              /^\d{3,4}p(?:\.m3u8)?$/.test(normalized) || /^[a-z]{2,3}\.m3u8$/.test(normalized);
-            if (!looksLikePlaylist) return '…';
-            return normalized.replace(/[^a-z0-9._-]/g, '_').slice(0, 32);
-          });
-          const safePath = safeParts.length ? `/${safeParts.join('/')}` : '/';
-          meta.textContent = `${role} · ${parsed.hostname} · ${safePath}`;
+          if (/\.mpd(?:[?#]|$)/i.test(parsed.pathname)) {
+            // DASH manifests have no HLS role segments; show only the host.
+            meta.textContent = `DASH manifest · ${parsed.hostname}`;
+          } else {
+            const rawParts = parsed.pathname.split('/').filter(Boolean).map(part => {
+              try { return decodeURIComponent(part); } catch { return part; }
+            });
+            const roleParts = rawParts.join('/').toLowerCase();
+            const role = /(^|[\/_-])audio(s)?([\/_-]|\.|$)|sound|aac/.test(roleParts)
+              ? 'Audio rendition'
+              : /(^|[\/_-])(video(s)?|variant(s)?|quality)([\/_-]|\.|$)/.test(roleParts)
+                ? 'Video playlist'
+                : /(^|[\/_-])(master|manifest|multivariant|main)([\/_-]|\.|$)/.test(roleParts)
+                  ? 'Master playlist'
+                  : 'HLS playlist';
+            const safeParts = rawParts.slice(-3).map(part => {
+              const normalized = part.toLowerCase();
+              const looksLikePlaylist = /^(?:master|main|manifest|multivariant|playlist|index|hls|audio|sound|aac|video|videos|variant|variants|quality|stream|streams)(?:[-_.](?:[a-z]{2,3}|\d{3,4}p|\d+))?(?:\.m3u8)?$/.test(normalized) ||
+                /^\d{3,4}p(?:\.m3u8)?$/.test(normalized) || /^[a-z]{2,3}\.m3u8$/.test(normalized);
+              if (!looksLikePlaylist) return '…';
+              return normalized.replace(/[^a-z0-9._-]/g, '_').slice(0, 32);
+            });
+            const safePath = safeParts.length ? `/${safeParts.join('/')}` : '/';
+            meta.textContent = `${role} · ${parsed.hostname} · ${safePath}`;
+          }
         } catch { meta.textContent = 'HLS playlist'; }
       } else {
         meta.textContent = mediaType.toUpperCase();
@@ -556,7 +567,11 @@ const renderResourcePicker = (resources) => {
   renderSection(resources.images, 'image', 'Images');
   renderSection(resources.videos, 'video', 'Videos');
   renderSection(resources.pdfs,   'pdf',   'PDFs');
-  renderSection(resources.hls || [], 'hls', 'HLS playlists');
+  const hlsItems = resources.hls || [];
+  const hlsSectionTitle = hlsItems.length > 0 && hlsItems.every(item => isDashSource(item.src))
+    ? 'DASH manifests'
+    : 'HLS playlists';
+  renderSection(hlsItems, 'hls', hlsSectionTitle);
   updateResourceCount();
 };
 
@@ -988,7 +1003,8 @@ downloadBtn.addEventListener('click', async () => {
       let pageReferer = '';
       try { pageReferer = new URL(getSafeReferer(currentTabUrl)).origin + '/'; } catch { /* omit unsafe referers */ }
       const jobId = crypto.randomUUID();
-      await platform.storage.putJob({
+      const isDash = /\.mpd(?:[?#]|$)/i.test(playlistUrl);
+      const jobRecord = {
         id: jobId,
         playlistUrl,
         autoStart: !hlsManualOptions?.checked,
@@ -997,14 +1013,23 @@ downloadBtn.addEventListener('click', async () => {
         title: sanitizeFilename(currentPageTitle || 'video', 'video').replace(/\.[a-z0-9]{2,5}$/i, ''),
         createdAt: Date.now(),
         status: 'queued',
-      });
+      };
+      if (isDash) {
+        // hls-page.js records the source page's own player for DASH jobs, so
+        // the job must remember which tab hosts the player.
+        jobRecord.mode = 'dash';
+        jobRecord.tabId = currentTabId;
+      }
+      await platform.storage.putJob(jobRecord);
       try {
         await platform.tabs.createExtensionPage(`hls.html?job=${encodeURIComponent(jobId)}`);
       } catch (error) {
         await platform.storage.deleteJob(jobId).catch(() => {});
         throw error;
       }
-      appendLog('▶ HLS job opened in a separate tab. Keep that tab open until the MP4 is saved.');
+      appendLog(isDash
+        ? '▶ DASH job opened in a separate tab. Keep that tab open until the recording is saved.'
+        : '▶ HLS job opened in a separate tab. Keep that tab open until the MP4 is saved.');
     } catch (error) {
       appendLog(`❌ Could not start HLS download: ${error?.message || 'extension storage or tab creation failed'}`);
     }

@@ -112,3 +112,60 @@ describe('HLS candidate detection', () => {
     });
   });
 });
+
+describe('DASH manifest detection', () => {
+  test('resolves relative DASH manifest URLs in the early page hook', async () => {
+    function FakeXHR() {}
+    FakeXHR.prototype.open = function () { return this; };
+    const pageWindow = {};
+    const context = {
+      window: pageWindow,
+      location: { href: 'https://watch.example/video/page' },
+      XMLHttpRequest: FakeXHR,
+      fetch: jest.fn(async () => ({ ok: true })),
+      URL,
+    };
+    vm.runInNewContext(hooksSource, context);
+
+    new context.XMLHttpRequest().open('GET', '../dash/xhr.mpd?sig=xhr-secret');
+    await pageWindow.fetch('/dash/fetch.mpd?sig=fetch-secret');
+
+    expect([...pageWindow.__gdriveUniversalDownloader.capturedHlsURLs]).toEqual([
+      'https://watch.example/dash/xhr.mpd?sig=xhr-secret',
+      'https://watch.example/dash/fetch.mpd?sig=fetch-secret',
+    ]);
+  });
+
+  test('prefers a captured, timed, or dash+xml DOM DASH manifest in the popup detection result', () => {
+    const window = {
+      __gdriveUniversalDownloader: {
+        capturedHlsURLs: new Set(['https://cdn.example/dash/manifest.mpd?sig=secret']),
+      },
+    };
+    const document = {
+      querySelectorAll(selector) {
+        if (selector === 'video[src], audio[src], source[src], a[href]') {
+          return [{ src: 'https://cdn.example/dash/dom.mpd', type: 'application/dash+xml' }];
+        }
+        return [];
+      },
+      querySelector: () => null,
+    };
+    vm.runInNewContext(detectSource, {
+      window,
+      document,
+      location: { href: 'https://watch.example/page' },
+      performance: { getEntriesByType: () => [{ name: 'https://cdn.example/dash/timing.mpd' }] },
+      URL,
+    });
+
+    const expected = [
+      'https://cdn.example/dash/manifest.mpd?sig=secret',
+      'https://cdn.example/dash/timing.mpd',
+      'https://cdn.example/dash/dom.mpd',
+    ];
+    expect(window.__gdriveUniversalDownloader.detectedType).toBe('universal');
+    expect(window.__gdriveUniversalDownloader.hlsPlaylists).toEqual(expected);
+    expect(window.__gdriveUniversalDownloader.universalResources.hls.map(item => item.src)).toEqual(expected);
+  });
+});

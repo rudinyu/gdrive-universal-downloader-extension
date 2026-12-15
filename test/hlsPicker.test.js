@@ -108,3 +108,40 @@ test('keeps one HLS choice exclusive from other HLS and media selections', () =>
   image.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   expect(items.map(item => item.querySelector('input').checked)).toEqual([true, false, false]);
 });
+
+test('labels DASH manifests and hides their signed URLs', () => {
+  const picker = makePicker();
+  picker.renderResourcePicker({
+    images: [],
+    videos: [],
+    pdfs: [],
+    hls: [{ src: 'https://cdn.example/dash/manifest.mpd?sig=secret' }],
+  });
+
+  const item = document.querySelector('.resource-item');
+  expect(item.dataset.type).toBe('hls');
+  expect(item.querySelector('.ri-name').textContent).toBe('DASH manifest 1.mpd');
+  // The signed URL stays in the item data but never reaches visible UI.
+  expect(item.querySelector('.ri-name').title).toBe('DASH manifest 1.mpd');
+  expect(item.querySelector('.ri-meta').textContent).toBe('DASH manifest · cdn.example');
+  expect(document.getElementById('resourceList').textContent).toContain('DASH manifests (1)');
+  expect(document.getElementById('resourceList').textContent).not.toContain('secret');
+});
+
+test('keeps the HLS header when a DASH manifest is mixed with HLS playlists', () => {
+  const picker = makePicker();
+  picker.renderResourcePicker({
+    images: [],
+    videos: [],
+    pdfs: [],
+    hls: [
+      { src: 'https://cdn.example/hls/master.m3u8?sig=secret' },
+      { src: 'https://cdn.example/dash/manifest.mpd?sig=secret' },
+    ],
+  });
+
+  expect(document.getElementById('resourceList').textContent).toContain('HLS playlists (2)');
+  expect(document.getElementById('resourceList').textContent).not.toContain('DASH manifests');
+  const items = [...document.querySelectorAll('.resource-item')];
+  expect(items[1].querySelector('.ri-name').textContent).toBe('DASH manifest 2.mpd');
+});

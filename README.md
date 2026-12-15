@@ -147,6 +147,8 @@ Decryption runs locally with the browser's WebCrypto API.
 
 The only way around these is to break the CDM, which circumvents a technological protection measure. That is prohibited by law (for example Taiwan Copyright Act Art. 80-2 and US DMCA §1201) and by Chrome Web Store and Firefox Add-ons policies. This extension will not implement it.
 
+**Note (v3.10.0+):** These rows describe the *remux pipeline* (fetch → decrypt → MP4). DRM-protected HLS can instead be captured in real time: the HLS tab plays the stream through EME and records the decrypted output with MediaRecorder, saving it as an ordinary file. The recording lasts as long as the playback and needs the tab open — it is a recording, not key extraction.
+
 **Technically possible but not implemented**
 
 | Scheme | Status | Reason |
@@ -155,6 +157,16 @@ The only way around these is to break the CDM, which circumvents a technological
 | **SAMPLE-AES-CTR / cenc (CMAF) with an identity key** | Rejected | Same; in practice almost always paired with Widevine or PlayReady |
 
 Downloading AES-128 streams may still be restricted by law in some places. Only download content you are entitled to access.
+
+#### DASH (MPEG-DASH) manifests
+
+Sites such as myVideo.net.tw serve MPEG-DASH (`.mpd` manifests) instead of HLS. Chrome's native `<video>` element cannot play `.mpd`, and the extension ships no DASH muxer, so a DASH job records the page's own player instead of fetching the manifest:
+
+1. Open the video page, click the extension icon, and select the **DASH manifest** entry — the popup labels it with the CDN hostname and keeps the full URL hidden.
+2. The dedicated tab opens and asks the page's video player to record. The site player already handles DASH + EME (Widevine); `recorder.js` captures its decrypted output in real time through `captureStream()` + `MediaRecorder`.
+3. Keep the tab open until the file is saved. Recording is real time — a 40-minute episode takes 40 minutes — and the output is `.webm` (VP9/Opus, then VP8/Opus or plain WebM) or `.mp4` when WebM is unsupported.
+
+Only the top-frame player is detected; videos inside iframes are not listed.
 
 ### ⚙️ PDF Settings
 
@@ -176,6 +188,7 @@ Downloading AES-128 streams may still be restricted by law in some places. Only 
 ├── manifest_firefox.json  # Firefox extension manifest (MV3, gecko settings)
 ├── build.sh               # Packages chrome.zip and firefox.zip
 ├── content-hooks.js       # XHR/fetch hooks injected at document_start
+├── recorder.js            # Page-player capture for DASH jobs (captureStream + MediaRecorder)
 ├── detect.js              # Page type + resource detection
 ├── downloader.js          # Main download logic (injected on demand)
 ├── popup.html             # Extension popup UI
@@ -185,6 +198,7 @@ Downloading AES-128 streams may still be restricted by law in some places. Only 
 ├── hls-page.js            # HLS job UI and network requests
 ├── hls-core.js            # Playlist parsing, validation, and bounded remux pipeline
 ├── hls-storage.js         # IndexedDB job handoff; OPFS output with bounded IndexedDB fallback
+├── drm.js                 # EME playback + DRM-decrypted recording in the HLS tab
 ├── lib/
 │   ├── jspdf.umd.min.js   # Bundled jsPDF (no remote dependency)
 │   ├── mux.js             # Bundled MPEG-TS to fMP4 transmuxer
@@ -204,13 +218,14 @@ Downloading AES-128 streams may still be restricted by law in some places. Only 
 | YouTube MediaRecorder | Must keep the tab open during recording; quality depends on what the player actually serves at the selected level |
 | YouTube video-only download | No audio track — use MediaRecorder option for audio+video |
 | CDN images with strict CORS | Falls back to direct-link download (browser saves as-is) |
-| HLS video playlist uses DRM (Widevine, FairPlay, PlayReady) or SAMPLE-AES | Rejected; see [HLS encryption and DRM](#hls-encryption-and-drm). Standard AES-128 streams are decrypted |
+| HLS video playlist uses DRM (Widevine, FairPlay, PlayReady) or SAMPLE-AES | DRM streams are captured in real time through EME (v3.10.0+); see [HLS encryption and DRM](#hls-encryption-and-drm). Standard AES-128 streams are decrypted; SAMPLE-AES is still rejected |
 | HLS playlist is live or low-latency, or uses separate video | Rejected with an explanation; ambiguous audio selections are skipped and valid video can be saved without audio |
 | HLS uses a separate AAC rendition in compatible fMP4 playlists | Combined with video into a two-track MP4 without re-encoding; if the rendition cannot be used, valid video-only output is marked `-no音訊.mp4` |
 | HLS uses codecs other than AVC/H.264 and AAC, or changing fMP4 maps/discontinuities | Rejected rather than labeled as MP4 |
 | HLS site/CDN blocks extension fetches or byte-range requests | Download may fail because CORS, cookies, referer checks, and server behavior vary by site |
 | HLS playlist or segment uses a private IP or local hostname | Rejected before the extension makes a request |
 | HLS output exceeds 4 GiB with OPFS, 192 MiB with the IndexedDB fallback, or an individual segment exceeds 8 MiB | Rejected; available browser storage can impose a lower limit |
+| DASH (`.mpd`) job | Recorded in real time from the page's own player: the tab must stay open for the full video duration, only top-frame players are detected (iframe players are not listed), and the output is `.webm` or `.mp4` |
 
 ### 🙏 Credits
 
@@ -368,6 +383,8 @@ Downloading AES-128 streams may still be restricted by law in some places. Only 
 
 唯一的辦法是破解 CDM，屬於規避防盜拷措施，違反法律（例如台灣《著作權法》第 80 條之 2、美國 DMCA §1201）以及 Chrome Web Store 與 Firefox 附加元件的政策。本擴充功能不會實作。
 
+**注意（v3.10.0+）**：上表描述的是 *remux 流程*（抓取 → 解密 → MP4）。DRM 保護的 HLS 也可以改為即時擷取：HLS 分頁透過 EME 播放串流，用 MediaRecorder 錄下解密後的輸出並存成普通檔案。錄製長度等於播放時間，且錄製期間要保持分頁開啟——這是錄製，不是取金鑰。
+
 **⏸ 技術上做得到，但目前沒做**
 
 | 項目 | 現況 | 原因 |
@@ -376,6 +393,16 @@ Downloading AES-128 streams may still be restricted by law in some places. Only 
 | **用普通金鑰的 SAMPLE-AES-CTR / cenc**（CMAF） | 拒絕 | 理由同上；實務上幾乎都搭配 Widevine 或 PlayReady |
 
 即使是 AES-128 串流，部分地區的法律仍可能限制下載。請只下載你有權存取的內容。
+
+#### DASH（MPEG-DASH）播放清單
+
+myVideo.net.tw 這類網站使用 MPEG-DASH（`.mpd` 播放清單）而非 HLS。Chrome 原生 `<video>` 無法播放 `.mpd`，擴充功能也沒有內建 DASH muxer，所以 DASH 工作會改為錄製頁面自己的播放器，而不是抓取播放清單：
+
+1. 開啟影片頁面、點擴充功能圖示，選取 **DASH manifest** 項目——popup 會以 CDN 主機名稱標示，並隱藏完整網址。
+2. 專用分頁開啟後，會要求頁面播放器開始錄製。網站播放器本身已處理 DASH + EME（Widevine）；`recorder.js` 透過 `captureStream()` + `MediaRecorder` 即時擷取解密後的輸出。
+3. 檔案存好前請保持分頁開啟。錄製是即時的——40 分鐘的節目就要錄 40 分鐘——輸出為 `.webm`（VP9/Opus，其次 VP8/Opus 或純 WebM），不支援 WebM 時為 `.mp4`。
+
+只偵測主畫面（top frame）的播放器；iframe 內的影片不會列出。
 
 ### ⚙️ PDF 設定說明
 
@@ -397,6 +424,7 @@ Downloading AES-128 streams may still be restricted by law in some places. Only 
 ├── manifest_firefox.json  # Firefox Extension manifest (MV3，含 gecko 設定)
 ├── build.sh               # 打包 chrome.zip 與 firefox.zip
 ├── content-hooks.js       # 於 document_start 注入的 XHR/fetch 攔截器
+├── recorder.js            # DASH 工作的頁面播放器擷取（captureStream + MediaRecorder）
 ├── detect.js              # 頁面類型與資源偵測
 ├── downloader.js          # 主要下載邏輯（按需注入）
 ├── popup.html             # Popup UI
@@ -406,6 +434,7 @@ Downloading AES-128 streams may still be restricted by law in some places. Only 
 ├── hls-page.js            # HLS 工作介面與網路請求
 ├── hls-core.js            # 播放清單解析、驗證與有界 remux 流程
 ├── hls-storage.js         # IndexedDB 工作交接；OPFS 輸出與有界 IndexedDB 備援
+├── drm.js                 # HLS 分頁的 EME 播放與 DRM 解密錄製
 ├── lib/
 │   ├── jspdf.umd.min.js   # 本地打包的 jsPDF（無遠端依賴）
 │   ├── mux.js             # MPEG-TS 轉 fMP4 transmuxer
@@ -425,13 +454,14 @@ Downloading AES-128 streams may still be restricted by law in some places. Only 
 | YouTube MediaRecorder | 錄製期間需保持分頁開啟；實際畫質取決於播放器在該等級實際提供的串流 |
 | YouTube 無聲直接下載 | 無音軌 — 需要聲音請選 MediaRecorder 選項 |
 | CDN 圖片有嚴格 CORS 限制 | 退回直接連結下載（瀏覽器原生存檔） |
-| HLS 影片播放清單使用 DRM（Widevine、FairPlay、PlayReady）或 SAMPLE-AES | 明確拒絕，見 [HLS 加密與 DRM](#hls-加密與-drm)；標準 AES-128 串流會解密 |
+| HLS 影片播放清單使用 DRM（Widevine、FairPlay、PlayReady）或 SAMPLE-AES | DRM 串流會即時透過 EME 擷取（v3.10.0+），見 [HLS 加密與 DRM](#hls-加密與-drm)；標準 AES-128 串流會解密；SAMPLE-AES 仍拒絕 |
 | HLS 是直播、低延遲或使用獨立影像 | 顯示原因並拒絕下載；模糊的音訊選擇會略過，若影片有效則可另存無音訊檔案 |
 | HLS 使用相容 fMP4 的獨立 AAC 音訊 rendition | 不重新編碼合併為雙軌 MP4；若獨立音訊無法使用，仍有效的純影片輸出會標示 `-no音訊.mp4` |
 | HLS 使用 AVC/H.264、AAC 以外的 codec，或 fMP4 初始化資料改變／discontinuity | 明確拒絕，避免輸出不相容的 MP4 |
 | HLS 網站或 CDN 阻擋 extension fetch 或 byte-range 請求 | 可能因 CORS、Cookie、Referer 或伺服器行為而失敗 |
 | HLS 播放清單或片段使用私有 IP 或本機主機名稱 | 發出請求前會拒絕 |
 | HLS 輸出超過 OPFS 的 4 GiB 上限、IndexedDB 備援的 192 MiB 上限，或單一片段超過 8 MiB | 明確拒絕；瀏覽器可用空間可能更少 |
+| DASH（`.mpd`）工作 | 由頁面自己的播放器即時錄製：錄滿片長期間要保持分頁開啟，只偵測主畫面播放器（iframe 內不列出），輸出為 `.webm` 或 `.mp4` |
 
 ### 🙏 致謝
 

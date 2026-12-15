@@ -28,6 +28,11 @@
       "js": ["content-hooks.js"],
       "world": "MAIN",
       "run_at": "document_start"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["recorder.js"],
+      "run_at": "document_idle"
     }
   ]
 }

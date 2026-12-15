@@ -343,7 +343,7 @@
     <!-- Universal resource picker (shown for 'universal' type) -->
     <div class="resource-picker" id="resourcePicker" style="display:none">
       <div class="resource-help" id="hlsPickerHint" style="display:none">
-        <div>Keep one HLS playlist selected by itself. It starts at the highest supported quality using the page title as the filename.</div>
+        <div>Keep one playlist selected by itself. HLS starts at the highest supported quality using the page title as the filename; a DASH manifest (.mpd) cannot play in the tab, so the extension records the page's own player instead.</div>
         <label class="hls-manual-toggle"><input type="checkbox" id="hlsManualOptions"> Choose quality and filename first</label>
         <label class="hls-license-row">DRM license URL (optional)<input type="text" id="hlsLicenseUrl" placeholder="https://license.example/getLicense" autocomplete="off" spellcheck="false"></label>
       </div>

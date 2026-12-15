@@ -3,10 +3,16 @@ const Platform = require('../hls-platform.js');
 const makeApi = (extensionScheme = 'moz-extension') => {
   const onChanged = { addListener: jest.fn(), removeListener: jest.fn() };
   return {
-    runtime: { id: 'test-extension', getURL: path => `${extensionScheme}://test/${path}` },
+    // The DASH recorder answers over runtime.onMessage from the page tab.
+    runtime: {
+      id: 'test-extension',
+      getURL: path => `${extensionScheme}://test/${path}`,
+      onMessage: { addListener: jest.fn(), removeListener: jest.fn() },
+    },
     tabs: {
       create: jest.fn(async options => ({ id: 7, ...options })),
       getCurrent: jest.fn(async () => ({ id: 7 })),
+      sendMessage: jest.fn(async () => ({ started: true })),
     },
     permissions: { contains: jest.fn(async () => true) },
     downloads: {
@@ -49,6 +55,13 @@ describe.each([
     expect(api.downloads.download).toHaveBeenCalledTimes(1);
     expect(api.downloads.search).toHaveBeenCalledWith({ id: 12 });
     expect(api.downloads.cancel).toHaveBeenCalledWith(12);
+    await expect(adapter.tabs.sendMessage(42, { gudRecorder: 'start', jobId: 'job-1' })).resolves.toEqual({ started: true });
+    expect(api.tabs.sendMessage).toHaveBeenCalledWith(42, { gudRecorder: 'start', jobId: 'job-1' });
+    const messageListener = jest.fn();
+    adapter.messages.addListener(messageListener);
+    adapter.messages.removeListener(messageListener);
+    expect(api.runtime.onMessage.addListener).toHaveBeenCalledWith(messageListener);
+    expect(api.runtime.onMessage.removeListener).toHaveBeenCalledWith(messageListener);
     await adapter.rules.addSessionRules([{ id: 123 }]);
     expect(api.declarativeNetRequest.updateSessionRules).toHaveBeenCalledWith({ addRules: [{ id: 123 }] });
     const onClose = jest.fn();

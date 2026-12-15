@@ -14,10 +14,10 @@ const waitFor = async predicate => {
   throw new Error('Timed out waiting for the HLS page state to update.');
 };
 
-const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', autoStart = true, networkFetchImpl, downloadImpl, separateDownloadImpl, drm }) => {
+const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', autoStart = true, networkFetchImpl, downloadImpl, separateDownloadImpl, drm, mode, tabId, sendMessageImpl }) => {
   const requests = [];
   const savedOptions = [];
-  const job = { id: jobId, playlistUrl, referer: '', title, status: 'queued', autoStart };
+  const job = { id: jobId, playlistUrl, referer: '', title, status: 'queued', autoStart, ...(mode ? { mode, tabId } : {}) };
   const storage = {
     getJob: jest.fn(async () => job),
     putJob: jest.fn(async () => {}),
@@ -47,7 +47,12 @@ const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', a
       }),
     },
     permissions: { ensureHostAccess: jest.fn(async () => true) },
-    tabs: { getCurrentId: jest.fn(async () => 42) },
+    tabs: {
+      getCurrentId: jest.fn(async () => 42),
+      sendMessage: jest.fn(async (targetTabId, message) => sendMessageImpl
+        ? sendMessageImpl(targetTabId, message)
+        : { started: true }),
+    },
     rules: { available: false },
     lifecycle: { kind: 'extension-tab', onPageClose: jest.fn() },
     downloads: {
@@ -59,6 +64,13 @@ const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', a
         removeListener: listener => listeners.delete(listener),
       },
     },
+  };
+  // The DASH recorder answers over runtime.onMessage; hls-page.js reaches it
+  // through Platform.messages, which the test mounts as an observable Set.
+  const messageListeners = new Set();
+  platform.messages = {
+    addListener: listener => messageListeners.add(listener),
+    removeListener: listener => messageListeners.delete(listener),
   };
   const downloadSpy = jest.spyOn(Core, 'downloadMediaPlaylist').mockImplementation(async (playlist, options) => {
     if (downloadImpl) return downloadImpl(playlist, options);
@@ -114,6 +126,7 @@ const mountHlsPage = ({ jobId, playlistUrl, playlists, title = 'Stream title', a
     savedOptions,
     storage,
     platform,
+    messageListeners,
     downloadSpy,
     separateDownloadSpy,
     cleanup() {
@@ -153,6 +166,12 @@ const makeFakeDrm = captureCalls => ({
       mimeType: 'video/webm',
     };
   }),
+  // Mirrors drm.js outputFilename: strip any existing extension, then append
+  // the extension matching the recorder's real mime type.
+  outputFilename: (value, mimeType) => {
+    const base = String(value ?? '').replace(/\.[a-z0-9]{1,10}$/i, '');
+    return `${base || 'video'}.${mimeType === 'video/mp4' ? 'mp4' : 'webm'}`;
+  },
 });
 
 const makeNetworkResponse = (url, status, headers, body) => {
@@ -487,6 +506,122 @@ test('captures a DRM-protected master variant through playback', async () => {
     await waitFor(() => harness.savedOptions.length === 1);
     expect(harness.savedOptions[0].filename).toBe('Stream title.webm');
     expect(harness.downloadSpy).not.toHaveBeenCalled();
+  } finally {
+    harness.cleanup();
+  }
+});
+
+// ── DASH (MPD) page-player recording ────────────────────────────────
+
+test('records a DASH job from the page player and saves the captured file', async () => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174070';
+  const captureCalls = [];
+  const harness = mountHlsPage({ jobId, playlistUrl: 'https://cdn.example/dash/manifest.mpd', playlists: new Map(), mode: 'dash', tabId: 42, drm: makeFakeDrm(captureCalls) });
+
+  try {
+    await waitFor(() => harness.platform.tabs.sendMessage.mock.calls.length === 1);
+    expect(harness.platform.tabs.sendMessage).toHaveBeenCalledWith(42, { gudRecorder: 'start', jobId });
+    // A DASH job never fetches the manifest: the page player is the source.
+    expect(harness.requests).toEqual([]);
+    expect(document.getElementById('sourceLabel').textContent).toBe('Selected DASH manifest on cdn.example');
+
+    await waitFor(() => harness.messageListeners.size === 1);
+    for (const listener of harness.messageListeners) {
+      listener({ gudRecorder: 'complete', jobId, blob: new Blob([new Uint8Array([1, 2, 3])], { type: 'video/webm' }), mimeType: 'video/webm' });
+    }
+
+    await waitFor(() => harness.savedOptions.length === 1);
+    expect(harness.savedOptions[0]).toMatchObject({ url: 'blob:extension-output', filename: 'Stream title.webm', saveAs: false });
+    expect(document.getElementById('filenameInput').value).toBe('Stream title.webm');
+    expect(document.getElementById('status').textContent).toBe('Page-player recording saved as Stream title.webm.');
+    expect(document.getElementById('progress').value).toBe(100);
+    expect(document.getElementById('progressLabel').textContent).toBe('3 B');
+    expect(harness.storage.deleteJob).toHaveBeenCalledWith(jobId);
+    expect(harness.downloadSpy).not.toHaveBeenCalled();
+    expect(captureCalls).toEqual([]);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('shows page-player recording progress on the DASH job page', async () => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174071';
+  const harness = mountHlsPage({ jobId, playlistUrl: 'https://cdn.example/dash/manifest.mpd', playlists: new Map(), mode: 'dash', tabId: 42 });
+
+  try {
+    await waitFor(() => harness.messageListeners.size === 1);
+    expect(document.getElementById('status').textContent).toBe('Recording the page player…');
+    for (const listener of harness.messageListeners) {
+      listener({ gudRecorder: 'progress', jobId, capturedSeconds: 3, duration: 10 });
+    }
+    expect(document.getElementById('progressLabel').textContent).toBe('Recording page player · 3s / 10s');
+    expect(document.getElementById('progress').value).toBe(30);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('retries the page-player start request once when the content script does not answer', async () => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174072';
+  let attempts = 0;
+  const sendMessageImpl = jest.fn(async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('Receiving end does not exist.');
+    return { started: true };
+  });
+  const harness = mountHlsPage({ jobId, playlistUrl: 'https://cdn.example/dash/manifest.mpd', playlists: new Map(), mode: 'dash', tabId: 42, sendMessageImpl });
+
+  try {
+    // The retry sleeps 700ms, far longer than the shared waitFor's 30
+    // setTimeout(0) turns, so this test polls with its own real-time loop.
+    for (let i = 0; i < 200 && harness.messageListeners.size === 0; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(harness.messageListeners.size).toBe(1);
+    expect(harness.platform.tabs.sendMessage).toHaveBeenCalledTimes(2);
+    expect(harness.platform.tabs.sendMessage.mock.calls).toEqual([
+      [42, { gudRecorder: 'start', jobId }],
+      [42, { gudRecorder: 'start', jobId }],
+    ]);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('cancels a DASH recording from the job page and reports the cancelled status', async () => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174073';
+  const harness = mountHlsPage({ jobId, playlistUrl: 'https://cdn.example/dash/manifest.mpd', playlists: new Map(), mode: 'dash', tabId: 42 });
+
+  try {
+    await waitFor(() => harness.messageListeners.size === 1);
+    document.getElementById('cancelBtn').click();
+    await waitFor(() => document.getElementById('status').textContent === 'Download cancelled.');
+    expect(harness.platform.tabs.sendMessage).toHaveBeenCalledWith(42, { gudRecorder: 'cancel', jobId });
+    expect(harness.savedOptions).toEqual([]);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('reports a missing source tab when a DASH job has no tab ID', async () => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174074';
+  const harness = mountHlsPage({ jobId, playlistUrl: 'https://cdn.example/dash/manifest.mpd', playlists: new Map(), mode: 'dash', tabId: null });
+
+  try {
+    await waitFor(() => document.getElementById('status').textContent === 'The source tab is no longer available. Start the capture again from the page popup.');
+    expect(harness.platform.tabs.sendMessage).not.toHaveBeenCalled();
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('reports the recorder no-video error with a friendly sentence', async () => {
+  const jobId = '123e4567-e89b-12d3-a456-426614174075';
+  const harness = mountHlsPage({ jobId, playlistUrl: 'https://cdn.example/dash/manifest.mpd', playlists: new Map(), mode: 'dash', tabId: 42, sendMessageImpl: async () => ({ error: 'no-video' }) });
+
+  try {
+    await waitFor(() => document.getElementById('status').textContent === 'The page has no video element. Start playback on the page first.');
+    expect(harness.messageListeners.size).toBe(0);
   } finally {
     harness.cleanup();
   }

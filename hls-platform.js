@@ -16,6 +16,7 @@
     const downloadsApi = extensionApi.downloads;
     const tabsApi = extensionApi.tabs;
     const permissionsApi = extensionApi.permissions;
+    const onMessageApi = extensionApi.runtime.onMessage;
 
     return {
       kind,
@@ -57,6 +58,19 @@
         createExtensionPage(path) {
           return tabsApi.create({ url: getExtensionUrl(path) });
         },
+        // The DASH recorder lives in the video page as a content script; the
+        // HLS tab drives start/cancel over tabs.sendMessage like the rest of
+        // the adapter (Promise-based in both Chrome MV3 and Firefox).
+        sendMessage(tabId, message) {
+          return tabsApi.sendMessage(tabId, message);
+        },
+      },
+      // The DASH recorder is a content script in the source page tab; it
+      // answers over runtime.onMessage, and hls-page.js must reach it through
+      // this adapter because the page script has no chrome global of its own.
+      messages: {
+        addListener(listener) { onMessageApi.addListener(listener); },
+        removeListener(listener) { onMessageApi.removeListener(listener); },
       },
       downloads: {
         download(options) { return downloadsApi.download(options); },

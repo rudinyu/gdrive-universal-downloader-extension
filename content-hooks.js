@@ -26,7 +26,10 @@
   ];
 
   const isVideoURL = url => VIDEO_PATTERNS.some(p => p.test(url));
-  const isHlsURL = url => /\.m3u8(?:$|[?#])/i.test(url);
+  // DASH manifests ride the same discovery channel as HLS playlists: the
+  // picker labels them by hostname and hls-page.js records them from the
+  // page player instead of fetching the manifest itself.
+  const isHlsURL = url => /\.m3u8(?:$|[?#])/i.test(url) || /\.mpd(?:$|[?#])/i.test(url);
   const recordURL  = url => {
     const value = typeof url === 'string' ? url : typeof url?.url === 'string' ? url.url : typeof url?.href === 'string' ? url.href : '';
     if (!value) return;

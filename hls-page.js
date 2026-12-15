@@ -30,6 +30,12 @@
   let autoStartTriggered = false;
   const refererRules = new Map();
   let nextRuleId = 200000 + Math.floor(Math.random() * 300000);
+  const isDashJob = () => job?.mode === 'dash' || /\.mpd(?:[?#]|$)/i.test(job?.playlistUrl || '');
+  // Friendly sentences for the page-player recorder's short start error codes.
+  const RECORDER_START_FAILURES = {
+    'no-video': 'The page has no video element. Start playback on the page first.',
+    'no-capture-stream': 'The video element cannot provide a capture stream.',
+  };
 
   const setStatus = (message, kind = '') => {
     status.textContent = message;
@@ -293,6 +299,18 @@
     filenameInput.value = Core.sanitizeOutputFilename(job.title);
     document.title = `HLS Downloader — ${filenameInput.value.replace(/\.mp4$/i, '')}`;
     controller = new AbortController();
+    if (isDashJob()) {
+      // Chrome's native <video> cannot play .mpd and the extension vendors no
+      // DASH muxer, so a DASH job records the page's own MSE player instead
+      // of fetching the manifest here.
+      sourceLabel.textContent = `Selected DASH manifest on ${host}`;
+      setStatus(job.autoStart === false
+        ? 'DASH manifest ready. Start the capture to record the page player.'
+        : 'DASH manifest ready. Starting capture…');
+      startBtn.disabled = false;
+      maybeAutoStart();
+      return;
+    }
     const result = await fetchPlaylist(initialUrl, controller.signal);
     pendingPlaylistUrl = result.url;
     if (/#EXT-X-STREAM-INF:/i.test(result.text)) {
@@ -419,6 +437,72 @@
     }
   };
 
+  // DASH jobs record the page's own player: the site's MSE player already
+  // handles DASH + EME + decryption, and Chrome's native <video> cannot play
+  // .mpd, so recorder.js captures that player's decrypted output in real time
+  // through captureStream() + MediaRecorder. The extension tab drives the
+  // recorder over tabs.sendMessage and receives its progress messages over
+  // runtime.onMessage.
+  const recordPagePlayer = async signal => {
+    if (!Number.isInteger(job?.tabId)) {
+      throw new Core.HlsError('The source tab is no longer available. Start the capture again from the page popup.', 'HLS_PLATFORM');
+    }
+    if (!Platform?.tabs?.sendMessage || !Platform?.messages) {
+      throw new Core.HlsError('The browser cannot message the source page tab.', 'HLS_PLATFORM');
+    }
+    const requestStart = () => Platform.tabs.sendMessage(job.tabId, { gudRecorder: 'start', jobId });
+    setStatus('Asking the page player to record…');
+    let ack;
+    try {
+      ack = await requestStart();
+    } catch {
+      // The content script may still be installing when the tab opens; give
+      // it a moment and retry once before giving up.
+      await new Promise(resolve => setTimeout(resolve, 700));
+      assertNotCancelled(signal);
+      try {
+        ack = await requestStart();
+      } catch {
+        throw new Core.HlsError('The page player did not answer the recording request. Keep the source tab open and start again.', 'HLS_PLATFORM');
+      }
+    }
+    if (!ack?.started) {
+      throw new Core.HlsError(ack?.message || RECORDER_START_FAILURES[ack?.error] || 'The page player did not accept the recording request.', 'HLS_PLATFORM');
+    }
+    setStatus('Recording the page player…');
+    return new Promise((resolve, reject) => {
+      const settle = () => {
+        Platform.messages.removeListener(onMessage);
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onMessage = message => {
+        if (message?.jobId !== jobId) return;
+        if (message.gudRecorder === 'progress') {
+          const captured = Number(message.capturedSeconds) || 0;
+          const duration = Number(message.duration) || 0;
+          progress.value = duration > 0 ? Math.min(99, Math.round((captured / duration) * 100)) : 0;
+          progressLabel.textContent = `Recording page player · ${captured}s / ${duration}s`;
+        } else if (message.gudRecorder === 'complete') {
+          settle();
+          resolve({ blob: message.blob, mimeType: message.mimeType });
+        } else if (message.gudRecorder === 'failed') {
+          settle();
+          reject(new Core.HlsError(message.message || 'The page player failed while recording.', 'HLS_PLATFORM'));
+        } else if (message.gudRecorder === 'cancelled') {
+          settle();
+          reject(new Core.HlsError('Download cancelled.', 'HLS_CANCELLED'));
+        }
+      };
+      const onAbort = () => {
+        Platform.tabs.sendMessage(job.tabId, { gudRecorder: 'cancel', jobId }).catch(() => {});
+        settle();
+        reject(new Core.HlsError('Download cancelled.', 'HLS_CANCELLED'));
+      };
+      Platform.messages.addListener(onMessage);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
   const start = async () => {
     if (busy) return;
     busy = true;
@@ -442,6 +526,24 @@
       heartbeatTimer = window.setInterval(() => {
         void Storage.updateJob(jobId, { heartbeatAt: Date.now() }).catch(() => {});
       }, 60 * 1000);
+      if (isDashJob()) {
+        const capture = await recordPagePlayer(signal);
+        assertNotCancelled(signal);
+        const filename = Drm?.outputFilename
+          ? Drm.outputFilename(filenameInput.value, capture.mimeType)
+          : filenameInput.value;
+        filenameInput.value = filename;
+        setStatus('Saving the recorded file…');
+        await finishDownload(capture.blob, filename, signal);
+        await Storage.deleteJob(jobId);
+        progress.value = 100;
+        setStatus(`Page-player recording saved as ${filename}.`, 'ok');
+        progressLabel.textContent = formatBytes(capture.blob.size);
+        completed = true;
+        controller = null;
+        cancelBtn.disabled = true;
+        return;
+      }
       if (pendingDrmUrl) {
         await captureDrmOutput(pendingDrmUrl, signal);
         completed = true;
