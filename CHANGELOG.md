@@ -1,3 +1,13 @@
+## [3.11.0] - 2026-12-15
+
+### Added
+- DASH (MPEG-DASH) support: `.mpd` manifests are detected and listed in the resource picker as
+  "DASH manifest" entries. Selecting one opens the dedicated tab, which records the page's own
+  video player in real time through `captureStream()` + `MediaRecorder` (the site player already
+  handles DASH + EME/Widevine) and saves the decrypted output as `.webm` or `.mp4`.
+- `recorder.js` content script performs the page-player capture; it is packaged in both extension
+  zips (build.sh and the release workflow verify it).
+
 ## [3.10.0] - 2026-12-15
 
 ### Added
