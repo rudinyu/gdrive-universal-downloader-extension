@@ -1,9 +1,13 @@
-# Changelog
+## [3.10.0] - 2026-12-15
 
-All notable changes to this project will be documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+### Added
+- DRM-protected HLS playback capture: Widevine, FairPlay, PlayReady, and ClearKey streams now play
+  in the HLS tab through EME; the decrypted output is recorded with MediaRecorder and saved via the
+  normal downloads flow instead of being rejected as `HLS_ENCRYPTED`.
+- The HLS picker accepts an optional DRM license URL, stored with the download job and used for the
+  license challenge/response during capture; `drm.js` also supports ClearKey key maps and a custom
+  license request hook.
+- `drm.js` is packaged in both extension zips (build.sh and the release workflow verify it).
 
 ## [3.9.0] - 2026-12-02
 
