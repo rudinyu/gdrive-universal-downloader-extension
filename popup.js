@@ -211,6 +211,30 @@ async function downloadBlobUrl(blobUrl, filename) {
   }
 }
 
+// Hand direct video files to video.html, which outlives this popup and fetches
+// them with the source page's Referer.
+async function openVideoJob(items) {
+  const platform = window.GUDHlsPlatform;
+  if (!platform?.storage) throw new Error('Extension storage is unavailable.');
+  // Only the origin is sent, matching the browser's default referrer policy.
+  const pageReferer = getSafeReferer(currentTabUrl);
+  const id = crypto.randomUUID();
+  await platform.storage.putJob({
+    id,
+    mode: 'video',
+    items: items.map(({ src, filename }) => ({ src, filename: sanitizeFilename(filename, 'video.mp4') })),
+    referer: pageReferer ? `${new URL(pageReferer).origin}/` : '',
+    createdAt: Date.now(),
+    status: 'queued',
+  });
+  try {
+    await platform.tabs.createExtensionPage(`video.html?job=${encodeURIComponent(id)}`);
+  } catch (error) {
+    await platform.storage.deleteJob(id).catch(() => {});
+    throw error;
+  }
+}
+
 // Shared inner logic for resolveUrlFallback (serialised, runs in world:MAIN).
 const _pageResolveFunc = async (targetUrl, origFilename) => {
   const nameFromUrl = u => {
@@ -1147,12 +1171,15 @@ downloadBtn.addEventListener('click', async () => {
       // navigation (which is what downloader.js triggerDownload() hits for
       // cross-origin URLs and causes the "navigates to webpage" symptom).
       // Images: fetched as blob so we can detect HTML wrappers (no timing race).
-      // Videos/PDFs: direct chrome.downloads (too large to buffer as blob).
+      // PDFs: direct chrome.downloads (too large to buffer as blob).
+      // Videos: handed to video.html last, because opening a tab closes the popup.
       {
+        const videoItems = selectedResources.filter(item => item.type === 'video');
+        const fileItems  = selectedResources.filter(item => item.type !== 'video');
         let done = 0;
-        for (let i = 0; i < selectedResources.length; i++) {
+        for (let i = 0; i < fileItems.length; i++) {
           if (i > 0) await new Promise(r => setTimeout(r, 200));
-          const item = selectedResources[i];
+          const item = fileItems[i];
           appendLog(`🔍 download: ${item.src}`);
           const referer = item.referer || currentTabUrl;
           try {
@@ -1162,24 +1189,6 @@ downloadBtn.addEventListener('click', async () => {
               const { blobUrl, filename } = await fetchAsBlob(item.src, referer, item.filename);
               await downloadBlobUrl(blobUrl, filename);
               appendLog(`✅ ${filename}`);
-            } else if (item.type === 'video') {
-              // Execute download from page context so the request carries the page's
-              // cookies and auto-Referer — chrome.downloads misses these and gets 403.
-              // Cross-origin <a download> may briefly navigate to the video URL but
-              // the download still triggers (confirmed behaviour).
-              await chrome.scripting.executeScript({
-                target: { tabId: currentTabId }, world: 'MAIN',
-                func: (url, fname) => {
-                  const a = document.createElement('a');
-                  a.href = url; a.download = fname;
-                  a.style.display = 'none';
-                  document.body.appendChild(a);
-                  a.dispatchEvent(new MouseEvent('click', { bubbles: false, cancelable: false }));
-                  document.body.removeChild(a);
-                },
-                args: [item.src, item.filename],
-              });
-              appendLog(`✅ ${item.filename}`);
             } else {
               // pdf — resolve HTML wrappers if present, then direct download
               const { resolvedUrl, filename } = await resolveUrlFallback(item.src, item.filename);
@@ -1191,7 +1200,11 @@ downloadBtn.addEventListener('click', async () => {
             appendLog(`❌ ${item.filename}: ${err?.message || String(err)}`);
           }
         }
-        appendLog(`🎉 Done! ${done}/${selectedResources.length} downloaded.`);
+        if (fileItems.length) appendLog(`🎉 Done! ${done}/${fileItems.length} downloaded.`);
+        if (videoItems.length) {
+          await openVideoJob(videoItems);
+          appendLog(`▶ ${videoItems.length} video(s) opened in a separate tab. Keep that tab open until they are saved.`);
+        }
         setBtnState(false);
         return;
       }
@@ -1320,4 +1333,4 @@ stopBtn.addEventListener('click', async () => {
 if (typeof module === 'undefined') init();
 
 // Export pure utilities for unit testing (no-op in browser where module is undefined)
-if (typeof module !== 'undefined') module.exports = { sanitizeFilename, getSafeReferer, FALLBACK_FILENAME };
+if (typeof module !== 'undefined') module.exports = { sanitizeFilename, getSafeReferer, openVideoJob, FALLBACK_FILENAME };

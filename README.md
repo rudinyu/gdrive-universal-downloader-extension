@@ -86,7 +86,7 @@ A Chrome & Firefox Extension that auto-detects downloadable content on **any web
 1. Open any webpage containing images, videos, or PDFs
 2. Click the 📥 extension icon
 3. A resource picker appears — check the items you want
-4. Click **Download** — files are saved to your downloads folder
+4. Click **Download** — files are saved to your downloads folder. Videos download in a separate tab; keep it open until they are saved
 
 #### Google Drive files (Docs, Sheets, Slides, PDF…)
 
@@ -196,6 +196,8 @@ Only the top-frame player is detected; videos inside iframes are not listed.
 ├── hls.html               # Persistent HLS download tab
 ├── hls-platform.js        # Chrome and Firefox WebExtension adapters
 ├── hls-page.js            # HLS job UI and network requests
+├── video.html             # Direct video download tab
+├── video-page.js          # Fetches video files with the source page's Referer
 ├── hls-core.js            # Playlist parsing, validation, and bounded remux pipeline
 ├── hls-storage.js         # IndexedDB job handoff; OPFS output with bounded IndexedDB fallback
 ├── drm.js                 # EME playback + DRM-decrypted recording in the HLS tab
@@ -322,7 +324,7 @@ Only the top-frame player is detected; videos inside iframes are not listed.
 1. 開啟含有圖片、影片或 PDF 的網頁
 2. 點擊 📥 擴充功能圖示
 3. 出現資源選擇器 — 勾選想要下載的項目
-4. 點 **Download** — 檔案存入下載資料夾
+4. 點 **Download** — 檔案存入下載資料夾。影片會在獨立分頁下載，存檔完成前請勿關閉
 
 #### Google Drive 檔案（Docs、Sheets、Slides、PDF…）
 
@@ -432,6 +434,8 @@ myVideo.net.tw 這類網站使用 MPEG-DASH（`.mpd` 播放清單）而非 HLS�
 ├── hls.html               # 持續執行 HLS 工作的專用分頁
 ├── hls-platform.js        # Chrome 與 Firefox WebExtension adapter
 ├── hls-page.js            # HLS 工作介面與網路請求
+├── video.html             # 一般影片下載分頁
+├── video-page.js          # 帶原網頁 Referer 抓取影片檔
 ├── hls-core.js            # 播放清單解析、驗證與有界 remux 流程
 ├── hls-storage.js         # IndexedDB 工作交接；OPFS 輸出與有界 IndexedDB 備援
 ├── drm.js                 # HLS 分頁的 EME 播放與 DRM 解密錄製

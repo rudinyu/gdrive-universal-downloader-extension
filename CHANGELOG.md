@@ -1,3 +1,11 @@
+## [Unreleased]
+
+### Fixed
+- Videos picked from a page are now fetched in a dedicated tab (`video.html`) with the source page's
+  Referer. Previously a cross-origin video opened in the browser's player instead of downloading, and
+  hotlink-protected CDNs answered that player with HTTP 403 ("No video with supported format and MIME
+  type found"). HTTP errors, web pages, and truncated files are now reported instead of shown as saved.
+
 ## [3.11.0] - 2026-12-15
 
 ### Added
