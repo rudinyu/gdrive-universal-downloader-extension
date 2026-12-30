@@ -1,4 +1,4 @@
-## [Unreleased]
+## [3.11.1] - 2026-12-30
 
 ### Fixed
 - Videos picked from a page are now fetched in a dedicated tab (`video.html`) with the source page's
