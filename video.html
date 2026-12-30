@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video Downloader</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: #101526; color: #e6e9f2; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    main { width: min(720px, calc(100% - 32px)); margin: 40px auto; padding: 24px; border: 1px solid #29334f; border-radius: 14px; background: #171f34; }
+    h1 { margin: 0 0 4px; font-size: 20px; }
+    p { margin: 8px 0; color: #aab5d0; }
+    ul { margin: 18px 0; padding: 0; list-style: none; }
+    li { margin: 8px 0; padding: 12px; border-radius: 8px; background: #0e1424; overflow-wrap: anywhere; }
+    .result { color: #9fb2dc; font-size: 13px; }
+    .result.error { color: #ff9e9e; }
+    .result.ok { color: #8bdaa0; }
+    button { min-height: 40px; padding: 9px 16px; border: 0; border-radius: 8px; color: white; font: inherit; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    #retryBtn { background: #4969d8; }
+    #cancelBtn { background: #aa3838; }
+    progress { display: block; width: 100%; height: 12px; margin: 20px 0 12px; accent-color: #6684f0; }
+    #status { min-height: 24px; margin-top: 12px; }
+    #status.error { color: #ff9e9e; }
+    #status.ok { color: #8bdaa0; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Video download</h1>
+    <p>Keep this tab open until every file is saved. The extension popup can close.</p>
+    <ul id="items"></ul>
+    <progress id="progress" max="100" value="0"></progress>
+    <button id="cancelBtn">Cancel</button>
+    <button id="retryBtn" class="hidden">Retry failed downloads</button>
+    <div id="status" role="status" aria-live="polite">Preparing…</div>
+  </main>
+  <script src="hls-storage.js"></script>
+  <script src="hls-platform.js"></script>
+  <script src="video-page.js"></script>
+</body>
+</html>
